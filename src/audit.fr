@@ -1,0 +1,303 @@
+//! Static translation quality linter (`Catalog::audit`) detecting missing keys, extra keys,
+//! missing attributes, mismatched variable placeholders, broken references, and parse errors.
+
+use std::{collections::BTreeSet, fmt};
+
+use crate::{catalog::Catalog, fluent::ast::Message, locale::Locale};
+
+/// Category of translation issue detected by [`Catalog::audit`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum AuditIssueKind {
+    /// Syntax error recorded during Fluent parsing.
+    ParseError,
+    /// Message present in the base locale is missing from the target locale.
+    MissingMessage,
+    /// Message exists in the target locale but not in the base locale.
+    ExtraMessage,
+    /// Message attribute present in the base locale is missing from the target locale.
+    MissingAttribute,
+    /// Message attribute exists in the target locale but not in the base locale.
+    ExtraAttribute,
+    /// Set of `$variable` placeholders in the target locale differs from the base locale.
+    MismatchedVariables,
+    /// Message references another message or attribute that does not exist in its bundle.
+    BrokenMessageRef,
+    /// Message references a `-term` or term attribute that does not exist in its bundle.
+    BrokenTermRef,
+}
+
+/// Single issue reported in an [`AuditReport`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuditIssue {
+    /// Locale in which the issue was found.
+    pub locale: Locale,
+    /// Classification of the issue.
+    pub kind: AuditIssueKind,
+    /// Affected message or attribute key (e.g. `"login-btn.tooltip"`).
+    pub key: String,
+    /// Human-readable explanation.
+    pub detail: String,
+}
+
+impl fmt::Display for AuditIssue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "[{}] {:?} '{}': {}",
+            self.locale, self.kind, self.key, self.detail
+        )
+    }
+}
+
+/// Aggregated result of auditing all locales in a [`Catalog`] against a base reference locale.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuditReport {
+    /// Reference locale against which all other bundles were compared.
+    pub base_locale: Locale,
+    /// All discovered translation issues.
+    pub issues: Vec<AuditIssue>,
+}
+
+impl AuditReport {
+    /// Returns `true` when zero issues were detected.
+    #[inline]
+    pub fn is_clean(&self) -> bool {
+        self.issues.is_empty()
+    }
+
+    /// Returns the total number of issues detected.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.issues.len()
+    }
+
+    /// Returns `true` when [`AuditReport::len`] is zero.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.issues.is_empty()
+    }
+
+    /// Filters issues belonging to `locale`.
+    pub fn issues_for(&self, locale: &Locale) -> Vec<&AuditIssue> {
+        let target = locale.base();
+        self.issues
+            .iter()
+            .filter(|i| i.locale.base() == target)
+            .collect()
+    }
+}
+
+impl fmt::Display for AuditReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.issues.is_empty() {
+            return write!(f, "i18n audit (base: {}): clean (0 issues)", self.base_locale);
+        }
+        writeln!(
+            f,
+            "i18n audit (base: {}): {} issue(s) found:",
+            self.base_locale,
+            self.issues.len()
+        )?;
+        for issue in self.issues.iter() {
+            writeln!(f, "  - {}", issue)?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn run_audit(catalog: &Catalog, base_locale: &Locale) -> AuditReport {
+    let mut issues: Vec<AuditIssue> = Vec::new();
+    let base_key = base_locale.base().to_string();
+    let base_bundle = catalog.bundle_exact(base_locale);
+
+    // Check every bundle for internal parse errors and broken references
+    for (bkey, bundle) in catalog.bundles_iter() {
+        for diag in bundle.parse_diagnostics() {
+            issues.push(AuditIssue {
+                locale: bundle.locale().clone(),
+                kind: AuditIssueKind::ParseError,
+                key: format!(
+                    "line {}:{}",
+                    diag.line.unwrap_or(0),
+                    diag.column.unwrap_or(0)
+                ),
+                detail: diag.message.clone(),
+            });
+        }
+
+        for (mid, msg) in bundle.messages.iter() {
+            check_refs_in_message(bundle, mid, msg, &mut issues);
+        }
+
+        if *bkey == base_key {
+            continue;
+        }
+        let Some(base) = base_bundle else {
+            continue;
+        };
+
+        // Compare against base bundle
+        for (mid, base_msg) in base.messages.iter() {
+            let Some(target_msg) = bundle.messages.get(mid) else {
+                issues.push(AuditIssue {
+                    locale: bundle.locale().clone(),
+                    kind: AuditIssueKind::MissingMessage,
+                    key: mid.clone(),
+                    detail: format!("present in '{}' but missing here", base_locale),
+                });
+                continue;
+            };
+
+            // Compare primary value variable sets
+            if let (Some(bp), Some(tp)) = (&base_msg.value, &target_msg.value) {
+                compare_vars(bundle.locale(), mid, bp, tp, &mut issues);
+            }
+
+            // Compare attributes
+            for ba in base_msg.attributes.iter() {
+                let attr_key = format!("{}.{}", mid, ba.id);
+                let Some(ta) = target_msg.attributes.iter().find(|a| a.id == ba.id) else {
+                    issues.push(AuditIssue {
+                        locale: bundle.locale().clone(),
+                        kind: AuditIssueKind::MissingAttribute,
+                        key: attr_key,
+                        detail: format!("attribute missing compared to '{}'", base_locale),
+                    });
+                    continue;
+                };
+                compare_vars(
+                    bundle.locale(),
+                    &attr_key,
+                    &ba.value,
+                    &ta.value,
+                    &mut issues,
+                );
+            }
+            for ta in target_msg.attributes.iter() {
+                if !base_msg.attributes.iter().any(|a| a.id == ta.id) {
+                    issues.push(AuditIssue {
+                        locale: bundle.locale().clone(),
+                        kind: AuditIssueKind::ExtraAttribute,
+                        key: format!("{}.{}", mid, ta.id),
+                        detail: format!("attribute does not exist in base '{}'", base_locale),
+                    });
+                }
+            }
+        }
+
+        // Extra messages not in base
+        for mid in bundle.messages.keys() {
+            if !base.messages.contains_key(mid) {
+                issues.push(AuditIssue {
+                    locale: bundle.locale().clone(),
+                    kind: AuditIssueKind::ExtraMessage,
+                    key: mid.clone(),
+                    detail: format!("message does not exist in base '{}'", base_locale),
+                });
+            }
+        }
+    }
+
+    // Deterministic sort for stable CI diffs
+    issues.sort_by(|a, b| {
+        a.locale
+            .to_string()
+            .cmp(&b.locale.to_string())
+            .then_with(|| a.key.cmp(&b.key))
+            .then_with(|| a.detail.cmp(&b.detail))
+    });
+
+    AuditReport {
+        base_locale: base_locale.clone(),
+        issues,
+    }
+}
+
+fn compare_vars(
+    locale: &Locale,
+    key: &str,
+    base_pat: &crate::fluent::ast::Pattern,
+    target_pat: &crate::fluent::ast::Pattern,
+    issues: &mut Vec<AuditIssue>,
+) {
+    let mut base_vars = BTreeSet::new();
+    let mut target_vars = BTreeSet::new();
+    base_pat.collect_variables(&mut base_vars);
+    target_pat.collect_variables(&mut target_vars);
+    if base_vars != target_vars {
+        let base_list: Vec<String> = base_vars.iter().map(|v| format!("${}", v)).collect();
+        let target_list: Vec<String> = target_vars.iter().map(|v| format!("${}", v)).collect();
+        issues.push(AuditIssue {
+            locale: locale.clone(),
+            kind: AuditIssueKind::MismatchedVariables,
+            key: key.to_string(),
+            detail: format!(
+                "expected variables [{}], found [{}]",
+                base_list.join(", "),
+                target_list.join(", ")
+            ),
+        });
+    }
+}
+
+fn check_refs_in_message(
+    bundle: &crate::fluent::FluentBundle,
+    mid: &str,
+    msg: &Message,
+    issues: &mut Vec<AuditIssue>,
+) {
+    let mut patterns: Vec<(String, &crate::fluent::ast::Pattern)> = Vec::new();
+    if let Some(ref p) = msg.value {
+        patterns.push((mid.to_string(), p));
+    }
+    for attr in msg.attributes.iter() {
+        patterns.push((format!("{}.{}", mid, attr.id), &attr.value));
+    }
+
+    for (key, pat) in patterns {
+        let mut msg_refs = Vec::new();
+        pat.collect_message_refs(&mut msg_refs);
+        for (ref_id, ref_attr) in msg_refs {
+            let valid = match ref_attr {
+                Some(ref a) => bundle.has_attribute(&ref_id, a),
+                None => bundle.has_message(&ref_id),
+            };
+            if !valid {
+                let target = match ref_attr {
+                    Some(a) => format!("{}.{}", ref_id, a),
+                    None => ref_id,
+                };
+                issues.push(AuditIssue {
+                    locale: bundle.locale().clone(),
+                    kind: AuditIssueKind::BrokenMessageRef,
+                    key: key.clone(),
+                    detail: format!("references missing message '{}'", target),
+                });
+            }
+        }
+
+        let mut term_refs = Vec::new();
+        pat.collect_term_refs(&mut term_refs);
+        for (term_id, term_attr) in term_refs {
+            let valid = match bundle.terms.get(&term_id) {
+                None => false,
+                Some(t) => match term_attr {
+                    Some(ref a) => t.attributes.iter().any(|at| at.id == *a),
+                    None => true,
+                },
+            };
+            if !valid {
+                let target = match term_attr {
+                    Some(a) => format!("-{}.{}", term_id, a),
+                    None => format!("-{}", term_id),
+                };
+                issues.push(AuditIssue {
+                    locale: bundle.locale().clone(),
+                    kind: AuditIssueKind::BrokenTermRef,
+                    key: key.clone(),
+                    detail: format!("references missing term '{}'", target),
+                });
+            }
+        }
+    }
+}

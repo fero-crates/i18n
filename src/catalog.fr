@@ -1,0 +1,749 @@
+//! Multi-locale [`Catalog`] managing embedded and external translation resources, fallback
+//! chains, hot reloading, fluent message builders, direct CLDR formatting shortcuts, and
+//! translation auditing.
+
+use std::{collections::HashMap, rc::Rc};
+
+use crate::{
+    audit::{AuditReport, run_audit},
+    data::{ListType, LocaleDataProvider, RelativeUnit, StaticDataProvider},
+    error::{Diagnostic, Error, Result},
+    fluent::{CustomFunction, FluentArgs, FluentBundle, FluentResource, FluentValue},
+    format::{
+        Collator, CollatorOptions, CompactDisplay, DateTimeFormatOptions, DateTimeFormatter,
+        DateTimeParts, DisplayNameKind, DisplayNames, ListFormatter, NumberFormatOptions,
+        NumberFormatter, RelativeTimeFormatter, RelativeTimeNumeric,
+    },
+    locale::{Locale, LocaleNegotiator, TextDirection, parse_accept_language, system_locale},
+    pseudo::{PseudoConfig, pseudo_localize},
+};
+
+/// Multi-locale internationalization catalog supporting both compiled-in (embedded) resources and
+/// external filesystem loading / hot-reload overrides.
+///
+/// # Resource Loading Strategies
+/// - **Embedded / Zero-I/O** (ideal for CLI tools, single-binary apps, and `js-wasm32`): call
+///   [`Catalog::add_ftl`] with compile-time string constants or `include_str!`.
+/// - **External / Hot-Reload** (ideal for games, mods, and desktop apps): call
+///   [`Catalog::load_dir`] or [`Catalog::load_ftl_file`], and call [`Catalog::reload_dir`] at
+///   runtime to pick up updated translations without restarting.
+/// - **Layered Overrides**: load compiled-in defaults first via [`Catalog::add_ftl`], then overlay
+///   external mod or patch files via [`Catalog::load_dir`] — matching keys override cleanly while
+///   unmodified keys retain their defaults.
+///
+/// # Examples
+/// ```fero
+/// use i18n::{Catalog, Locale};
+///
+/// let mut i18n = Catalog::new(Locale::en_us());
+/// i18n.add_ftl(Locale::en_us(), "welcome = Welcome, { $name }!\n");
+/// i18n.add_ftl(Locale::zh_cn(), "welcome = 欢迎，{ $name }！\n");
+///
+/// i18n.set_locale(Locale::zh_cn());
+/// assert_eq!(i18n.msg("welcome").arg("name", "世界").format(), "欢迎，世界！");
+/// ```
+pub struct Catalog {
+    active_locale: Locale,
+    default_locale: Locale,
+    bundles: HashMap<String, FluentBundle>,
+    data_provider: Rc<dyn LocaleDataProvider>,
+    custom_functions: HashMap<String, CustomFunction>,
+    pseudo: PseudoConfig,
+}
+
+impl Default for Catalog {
+    fn default() -> Catalog {
+        Catalog::new(Locale::en_us())
+    }
+}
+
+impl Catalog {
+    /// Creates an empty [`Catalog`] whose initial active and fallback locale is `default_locale`.
+    pub fn new(default_locale: Locale) -> Catalog {
+        Catalog {
+            active_locale: default_locale.clone(),
+            default_locale,
+            bundles: HashMap::new(),
+            data_provider: Rc::new(StaticDataProvider),
+            custom_functions: HashMap::new(),
+            pseudo: PseudoConfig::off(),
+        }
+    }
+
+    /// Returns the currently active [`Locale`].
+    #[inline]
+    pub fn locale(&self) -> &Locale {
+        &self.active_locale
+    }
+
+    /// Returns the default fallback [`Locale`].
+    #[inline]
+    pub fn default_locale(&self) -> &Locale {
+        &self.default_locale
+    }
+
+    /// Returns the reading direction (`Ltr` or `Rtl`) of the active locale.
+    #[inline]
+    pub fn direction(&self) -> TextDirection {
+        self.active_locale.direction()
+    }
+
+    /// Switches the active [`Locale`] at runtime.
+    pub fn set_locale(&mut self, locale: Locale) {
+        self.active_locale = locale;
+    }
+
+    /// Negotiates and activates the best matching loaded locale from an HTTP `Accept-Language`
+    /// header, returning the selected [`Locale`].
+    pub fn set_locale_from_accept_language(&mut self, header: &str) -> Locale {
+        let requested = parse_accept_language(header);
+        let available = self.available_locales();
+        let chosen = LocaleNegotiator::best_match(&requested, &available, &self.default_locale);
+        self.active_locale = chosen.clone();
+        chosen
+    }
+
+    /// Detects the host OS locale and negotiates the best matching loaded locale, returning the
+    /// selected [`Locale`].
+    pub fn set_system_locale(&mut self) -> Locale {
+        let sys = system_locale();
+        let available = self.available_locales();
+        let chosen = LocaleNegotiator::best_match(&[sys], &available, &self.default_locale);
+        self.active_locale = chosen.clone();
+        chosen
+    }
+
+    /// Lists all locales currently loaded in this catalog.
+    pub fn available_locales(&self) -> Vec<Locale> {
+        let mut out: Vec<Locale> = self.bundles.values().map(|b| b.locale().clone()).collect();
+        out.sort_by(|a, b| a.to_string().cmp(&b.to_string()));
+        out
+    }
+
+    /// Installs a custom [`LocaleDataProvider`] used by all bundles and direct formatting helpers.
+    pub fn set_data_provider<P: LocaleDataProvider + 'static>(&mut self, provider: P) {
+        let shared: Rc<dyn LocaleDataProvider> = Rc::new(provider);
+        self.data_provider = shared.clone();
+        for bundle in self.bundles.values_mut() {
+            bundle.set_data_provider(shared.clone());
+        }
+    }
+
+    /// Registers a custom Fluent function available to all current and future bundles in this
+    /// catalog.
+    pub fn add_function<F>(&mut self, name: impl Into<String>, func: F)
+    where
+        F: Fn(&[FluentValue], &[(String, FluentValue)], &Locale) -> FluentValue + 'static,
+    {
+        let key = name.into();
+        let shared: CustomFunction = Rc::new(func);
+        self.custom_functions.insert(key.clone(), shared.clone());
+        for bundle in self.bundles.values_mut() {
+            bundle.functions.insert(key.clone(), shared.clone());
+        }
+    }
+
+    /// Enables or disables pseudo-localization on all formatted output strings.
+    pub fn set_pseudo(&mut self, config: PseudoConfig) {
+        self.pseudo = config;
+    }
+
+    /// Returns the active [`PseudoConfig`].
+    #[inline]
+    pub fn pseudo(&self) -> &PseudoConfig {
+        &self.pseudo
+    }
+
+    /// Clears all loaded translation bundles (useful before full hot-reload).
+    pub fn clear_bundles(&mut self) {
+        self.bundles.clear();
+    }
+
+    fn ensure_bundle(&mut self, locale: Locale) -> &mut FluentBundle {
+        let key = locale.base().to_string();
+        if !self.bundles.contains_key(&key) {
+            let mut bundle = FluentBundle::new(locale);
+            bundle.set_data_provider(self.data_provider.clone());
+            for (fname, fimpl) in self.custom_functions.iter() {
+                bundle.functions.insert(fname.clone(), fimpl.clone());
+            }
+            self.bundles.insert(key.clone(), bundle);
+        }
+        self.bundles.get_mut(&key).unwrap()
+    }
+
+    /// Resiliently parses and merges a Fluent (`.ftl`) resource into `locale`.
+    ///
+    /// Returns any non-fatal parse diagnostics encountered while loading valid entries.
+    pub fn add_ftl(&mut self, locale: Locale, source: &str) -> Vec<Diagnostic> {
+        let resource = FluentResource::parse(source);
+        let diags = resource.diagnostics().to_vec();
+        self.ensure_bundle(locale).add_resource(resource);
+        diags
+    }
+
+    /// Strictly parses and merges a Fluent (`.ftl`) resource into `locale`, returning an error on
+    /// the first syntax error.
+    pub fn add_ftl_strict(&mut self, locale: Locale, source: &str) -> Result<()> {
+        let resource = FluentResource::parse_strict(source)?;
+        self.ensure_bundle(locale).add_resource(resource);
+        Ok(())
+    }
+
+    /// Decodes a pre-compiled `.ftlb` binary resource (produced by [`FluentResource::to_bytes`],
+    /// [`Catalog::export_binary`], or the `ftlc` compiler) and merges it into `locale`, returning
+    /// the number of entries loaded.
+    pub fn add_binary(&mut self, locale: Locale, bytes: &[u8]) -> Result<usize> {
+        let resource = FluentResource::from_bytes(bytes)?;
+        let count = resource.entry_count();
+        self.ensure_bundle(locale).add_resource(resource);
+        Ok(count)
+    }
+
+    /// Compiles all merged messages and terms currently loaded for `locale` into a compact,
+    /// checksummed `.ftlb` binary buffer.
+    pub fn export_binary(&self, locale: &Locale) -> Result<Vec<u8>> {
+        let bundle = self
+            .bundle_exact(locale)
+            .ok_or_else(|| Error::InvalidResource {
+                format: "ftlb".to_string(),
+                message: format!("no bundle loaded for locale '{}'", locale),
+            })?;
+        Ok(bundle.to_bytes())
+    }
+
+    /// Loads a pre-compiled external `.ftlb` binary file from disk into `locale`.
+    pub fn load_binary_file(&mut self, locale: Locale, path: &str) -> Result<usize> {
+        let bytes = read_binary_file(path)?;
+        self.add_binary(locale, &bytes)
+    }
+
+    /// Parses a JSON object (including arbitrarily nested objects flattened with `'-'`) and merges
+    /// its string entries into `locale`, returning the number of messages imported.
+    #[cfg(feature = "json")]
+    pub fn add_json(&mut self, locale: Locale, source: &str) -> Result<usize> {
+        let val: json::Value = json::from_str(source).map_err(|e| Error::InvalidResource {
+            format: "json".to_string(),
+            message: e.to_string(),
+        })?;
+        let mut pairs: Vec<(String, String)> = Vec::new();
+        flatten_json_value("", &val, &mut pairs);
+        let count = pairs.len();
+        let bundle = self.ensure_bundle(locale);
+        for (k, v) in pairs {
+            bundle.add_simple_message(k, v);
+        }
+        Ok(count)
+    }
+
+    /// Parses a TOML document (including nested tables flattened with `'-'`) and merges its string
+    /// entries into `locale`, returning the number of messages imported.
+    #[cfg(feature = "toml")]
+    pub fn add_toml(&mut self, locale: Locale, source: &str) -> Result<usize> {
+        let table = toml::parse(source).map_err(|e| Error::InvalidResource {
+            format: "toml".to_string(),
+            message: e.to_string(),
+        })?;
+        let mut pairs: Vec<(String, String)> = Vec::new();
+        flatten_toml_table("", &table, &mut pairs);
+        let count = pairs.len();
+        let bundle = self.ensure_bundle(locale);
+        for (k, v) in pairs {
+            bundle.add_simple_message(k, v);
+        }
+        Ok(count)
+    }
+
+    /// Loads a single external `.ftl` file from disk into `locale` (can be called after
+    /// [`Catalog::add_ftl`] to overlay external patches or mods).
+    pub fn load_ftl_file(&mut self, locale: Locale, path: &str) -> Result<Vec<Diagnostic>> {
+        let content = read_text_file(path)?;
+        Ok(self.add_ftl(locale, &content))
+    }
+
+    /// Loads external translation resources from directory `dir_path`.
+    ///
+    /// Supports both conventional layouts:
+    /// - Single file per locale: `locales/en-US.ftl`, `locales/zh-CN.ftl`
+    /// - Subdirectory per locale: `locales/en-US/common.ftl`, `locales/en-US/menu.ftl`
+    ///
+    /// When the `json` or `toml` features are enabled, `.json` and `.toml` files are loaded too.
+    /// Returns the total number of resource files loaded.
+    pub fn load_dir(&mut self, dir_path: &str) -> Result<usize> {
+        load_dir_impl(self, dir_path)
+    }
+
+    /// Clears all loaded bundles and reloads them from `dir_path` for live hot-reload.
+    pub fn reload_dir(&mut self, dir_path: &str) -> Result<usize> {
+        self.clear_bundles();
+        self.load_dir(dir_path)
+    }
+
+    /// Looks up and formats message `id` without arguments, falling back through the locale chain
+    /// and returning `id` itself if missing.
+    pub fn t(&self, id: &str) -> String {
+        let empty = FluentArgs::new();
+        self.format(id, &empty).0
+    }
+
+    /// Strict variant of [`Catalog::t`] returning [`Error::MissingMessage`] if `id` does not
+    /// exist in the active locale or any fallback locale.
+    pub fn try_t(&self, id: &str) -> Result<String> {
+        let empty = FluentArgs::new();
+        self.try_format(id, &empty)
+    }
+
+    /// Looks up and formats message attribute `id.attribute` without arguments, falling back to
+    /// `"id.attribute"` if missing.
+    pub fn attr(&self, id: &str, attribute: &str) -> String {
+        let empty = FluentArgs::new();
+        self.format_attribute(id, attribute, &empty).0
+    }
+
+    /// Strict variant of [`Catalog::attr`] returning [`Error::MissingAttribute`] if missing.
+    pub fn try_attr(&self, id: &str, attribute: &str) -> Result<String> {
+        let empty = FluentArgs::new();
+        self.try_format_attribute(id, attribute, &empty)
+    }
+
+    /// Formats message `id` with `args`, walking the active locale's fallback chain and then the
+    /// default locale's fallback chain. Returns `(formatted_text, diagnostics)`.
+    pub fn format(&self, id: &str, args: &FluentArgs) -> (String, Vec<Diagnostic>) {
+        for bundle in self.resolution_bundles() {
+            let (maybe, diags) = bundle.format(id, args);
+            if let Some(text) = maybe {
+                return (pseudo_localize(&text, &self.pseudo), diags);
+            }
+        }
+        (
+            id.to_string(),
+            vec![Diagnostic::runtime(
+                crate::error::DiagnosticKind::MissingMessage,
+                format!("missing message '{}'", id),
+            )],
+        )
+    }
+
+    /// Strict variant of [`Catalog::format`] returning [`Error::MissingMessage`] when `id` is
+    /// absent from all fallback locales.
+    pub fn try_format(&self, id: &str, args: &FluentArgs) -> Result<String> {
+        for bundle in self.resolution_bundles() {
+            let (maybe, _) = bundle.format(id, args);
+            if let Some(text) = maybe {
+                return Ok(pseudo_localize(&text, &self.pseudo));
+            }
+        }
+        Err(Error::MissingMessage { id: id.to_string() })
+    }
+
+    /// Formats attribute `id.attribute` with `args` across the fallback chain.
+    pub fn format_attribute(
+        &self,
+        id: &str,
+        attribute: &str,
+        args: &FluentArgs,
+    ) -> (String, Vec<Diagnostic>) {
+        for bundle in self.resolution_bundles() {
+            let (maybe, diags) = bundle.format_attribute(id, attribute, args);
+            if let Some(text) = maybe {
+                return (pseudo_localize(&text, &self.pseudo), diags);
+            }
+        }
+        let full = format!("{}.{}", id, attribute);
+        (
+            full,
+            vec![Diagnostic::runtime(
+                crate::error::DiagnosticKind::MissingAttribute,
+                format!("missing attribute '{}.{}'", id, attribute),
+            )],
+        )
+    }
+
+    /// Strict variant of [`Catalog::format_attribute`].
+    pub fn try_format_attribute(
+        &self,
+        id: &str,
+        attribute: &str,
+        args: &FluentArgs,
+    ) -> Result<String> {
+        for bundle in self.resolution_bundles() {
+            let (maybe, _) = bundle.format_attribute(id, attribute, args);
+            if let Some(text) = maybe {
+                return Ok(pseudo_localize(&text, &self.pseudo));
+            }
+        }
+        Err(Error::MissingAttribute {
+            id: id.to_string(),
+            attribute: attribute.to_string(),
+        })
+    }
+
+    /// Starts a fluent ergonomic [`MessageBuilder`] for `id` (avoiding manual [`FluentArgs`]
+    /// construction).
+    ///
+    /// # Examples
+    /// ```fero
+    /// use i18n::{Catalog, Locale};
+    ///
+    /// let mut i18n = Catalog::new(Locale::en_us());
+    /// i18n.add_ftl(
+    ///     Locale::en_us(),
+    ///     "hi = Hello { $user }, you have { $n } alerts.\n",
+    /// );
+    /// let text = i18n.msg("hi").arg("user", "Sam").arg("n", 3).format();
+    /// assert_eq!(text, "Hello Sam, you have 3 alerts.");
+    /// ```
+    pub fn msg<'a>(&'a self, id: &'a str) -> MessageBuilder<'a> {
+        MessageBuilder {
+            catalog: self,
+            id,
+            attribute: None,
+            args: FluentArgs::new(),
+        }
+    }
+
+    /// Audits all loaded locales against `base_locale`, reporting missing/extra keys, missing
+    /// attributes, mismatched `$variable` placeholders, broken references, and parse errors.
+    pub fn audit(&self, base_locale: &Locale) -> AuditReport {
+        run_audit(self, base_locale)
+    }
+
+    // -----------------------------------------------------------------------
+    // Direct Locale-Aware Formatting Shortcuts
+    // -----------------------------------------------------------------------
+
+    /// Creates a [`NumberFormatter`] for the active locale using this catalog's data provider.
+    pub fn number_formatter(&self, options: NumberFormatOptions) -> NumberFormatter {
+        NumberFormatter::with_provider(&self.active_locale, options, &*self.data_provider)
+    }
+
+    /// Formats a decimal number in the active locale.
+    pub fn format_number(&self, value: f64) -> String {
+        self.number_formatter(NumberFormatOptions::decimal())
+            .format_with_provider(value, &*self.data_provider)
+    }
+
+    /// Formats a currency amount (ISO 4217 `code`, e.g. `"CNY"`, `"USD"`, `"EUR"`) in the active
+    /// locale.
+    pub fn format_currency(&self, value: f64, code: &str) -> String {
+        self.number_formatter(NumberFormatOptions::currency(code))
+            .format_with_provider(value, &*self.data_provider)
+    }
+
+    /// Formats a ratio (`0.75` -> `"75%"` / `"75 %"`) in the active locale.
+    pub fn format_percent(&self, value: f64) -> String {
+        self.number_formatter(NumberFormatOptions::percent())
+            .format_with_provider(value, &*self.data_provider)
+    }
+
+    /// Formats a number using short compact notation (`1.5万`, `1.2K`) in the active locale.
+    pub fn format_compact(&self, value: f64) -> String {
+        self.number_formatter(NumberFormatOptions::compact(CompactDisplay::Short))
+            .format_with_provider(value, &*self.data_provider)
+    }
+
+    /// Formats civil date/time components in the active locale.
+    pub fn format_datetime(&self, parts: &DateTimeParts, options: DateTimeFormatOptions) -> String {
+        DateTimeFormatter::with_provider(&self.active_locale, options, &*self.data_provider)
+            .format(parts)
+    }
+
+    /// Formats a relative time offset (`-1, RelativeUnit::Day` -> `"yesterday"` / `"昨天"`) in
+    /// the active locale.
+    pub fn format_relative(&self, value: i64, unit: RelativeUnit) -> String {
+        RelativeTimeFormatter::new(&self.active_locale, RelativeTimeNumeric::Auto)
+            .format_with_provider(value, unit, &*self.data_provider)
+    }
+
+    /// Formats a slice of items as a localized list (`Conjunction`, `Disjunction`, or `Unit`).
+    pub fn format_list<S: AsRef<str>>(&self, items: &[S], list_type: ListType) -> String {
+        ListFormatter::with_provider(&self.active_locale, list_type, &*self.data_provider)
+            .format(items)
+    }
+
+    /// Resolves a localized display name (language, region, script, or currency) in the active
+    /// locale.
+    pub fn display_name(&self, kind: DisplayNameKind, code: &str) -> Option<String> {
+        DisplayNames::new(&self.active_locale, kind).of_with_provider(code, &*self.data_provider)
+    }
+
+    /// Creates a [`Collator`] configured for the active locale.
+    pub fn collator(&self, options: CollatorOptions) -> Collator {
+        Collator::with_options(&self.active_locale, options)
+    }
+
+    pub(crate) fn bundle_exact(&self, locale: &Locale) -> Option<&FluentBundle> {
+        self.bundles.get(&locale.base().to_string())
+    }
+
+    pub(crate) fn bundles_iter(&self) -> impl Iterator<Item = (&String, &FluentBundle)> {
+        self.bundles.iter()
+    }
+
+    fn resolution_bundles(&self) -> Vec<&FluentBundle> {
+        let mut seen: Vec<String> = Vec::new();
+        let mut out: Vec<&FluentBundle> = Vec::new();
+        let mut push_chain = |loc: &Locale| {
+            for cand in loc.fallback_chain() {
+                let k = cand.to_string();
+                if !seen.contains(&k) {
+                    seen.push(k.clone());
+                    if let Some(b) = self.bundles.get(&k) {
+                        out.push(b);
+                    }
+                }
+            }
+        };
+        push_chain(&self.active_locale);
+        if self.default_locale.base() != self.active_locale.base() {
+            push_chain(&self.default_locale);
+        }
+        out
+    }
+}
+
+/// Fluent ergonomic builder returned by [`Catalog::msg`].
+pub struct MessageBuilder<'a> {
+    catalog: &'a Catalog,
+    id: &'a str,
+    attribute: Option<&'a str>,
+    args: FluentArgs,
+}
+
+impl<'a> MessageBuilder<'a> {
+    /// Selects a named message attribute (e.g. `.attr("tooltip")`).
+    pub fn attr(mut self, attribute: &'a str) -> MessageBuilder<'a> {
+        self.attribute = Some(attribute);
+        self
+    }
+
+    /// Binds a named argument `$key = value`.
+    pub fn arg<V: Into<FluentValue>>(
+        mut self,
+        key: impl Into<String>,
+        value: V,
+    ) -> MessageBuilder<'a> {
+        self.args.insert(key, value);
+        self
+    }
+
+    /// Formats the message, returning the resolved string (falling back gracefully if missing).
+    pub fn format(self) -> String {
+        match self.attribute {
+            Some(a) => self.catalog.format_attribute(self.id, a, &self.args).0,
+            None => self.catalog.format(self.id, &self.args).0,
+        }
+    }
+
+    /// Formats the message and also returns any non-fatal runtime [`Diagnostic`]s.
+    pub fn format_with_diagnostics(self) -> (String, Vec<Diagnostic>) {
+        match self.attribute {
+            Some(a) => self.catalog.format_attribute(self.id, a, &self.args),
+            None => self.catalog.format(self.id, &self.args),
+        }
+    }
+
+    /// Strictly formats the message, returning [`Error::MissingMessage`] or
+    /// [`Error::MissingAttribute`] if absent.
+    pub fn try_format(self) -> Result<String> {
+        match self.attribute {
+            Some(a) => self.catalog.try_format_attribute(self.id, a, &self.args),
+            None => self.catalog.try_format(self.id, &self.args),
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_text_file(path: &str) -> Result<String> {
+    std::fs::read_to_string(path).map_err(|e| Error::Io {
+        path: path.to_string(),
+        message: e.to_string(),
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+fn read_text_file(path: &str) -> Result<String> {
+    Err(Error::UnsupportedPlatform {
+        message: format!(
+            "filesystem loading ('{}') is unavailable on wasm32; use Catalog::add_ftl with embedded strings",
+            path
+        ),
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_binary_file(path: &str) -> Result<Vec<u8>> {
+    std::fs::read(path).map_err(|e| Error::Io {
+        path: path.to_string(),
+        message: e.to_string(),
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+fn read_binary_file(path: &str) -> Result<Vec<u8>> {
+    Err(Error::UnsupportedPlatform {
+        message: format!(
+            "binary file loading ('{}') is unavailable on wasm32; use Catalog::add_binary with embedded bytes",
+            path
+        ),
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn load_dir_impl(catalog: &mut Catalog, dir_path: &str) -> Result<usize> {
+    let rd = std::fs::read_dir(dir_path).map_err(|e| Error::Io {
+        path: dir_path.to_string(),
+        message: e.to_string(),
+    })?;
+    let mut entries: Vec<std::path::PathBuf> = Vec::new();
+    for entry in rd {
+        let entry = entry.map_err(|e| Error::Io {
+            path: dir_path.to_string(),
+            message: e.to_string(),
+        })?;
+        entries.push(entry.path());
+    }
+    entries.sort();
+
+    let mut loaded = 0usize;
+    for path in entries {
+        if path.is_dir() {
+            let Some(folder_name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let Ok(loc) = Locale::parse(folder_name) else {
+                continue;
+            };
+            let sub_rd = std::fs::read_dir(&path).map_err(|e| Error::Io {
+                path: path.display().to_string(),
+                message: e.to_string(),
+            })?;
+            let mut sub_files: Vec<std::path::PathBuf> = Vec::new();
+            for se in sub_rd {
+                let se = se.map_err(|e| Error::Io {
+                    path: path.display().to_string(),
+                    message: e.to_string(),
+                })?;
+                sub_files.push(se.path());
+            }
+            sub_files.sort();
+            for sf in sub_files {
+                if sf.is_file() && load_typed_file(catalog, &loc, &sf)? {
+                    loaded += 1;
+                }
+            }
+        } else if path.is_file() {
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let Ok(loc) = Locale::parse(stem) else {
+                continue;
+            };
+            if load_typed_file(catalog, &loc, &path)? {
+                loaded += 1;
+            }
+        }
+    }
+    Ok(loaded)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn load_dir_impl(_catalog: &mut Catalog, dir_path: &str) -> Result<usize> {
+    Err(Error::UnsupportedPlatform {
+        message: format!(
+            "directory loading ('{}') is unavailable on wasm32; use Catalog::add_ftl with embedded strings",
+            dir_path
+        ),
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn load_typed_file(catalog: &mut Catalog, locale: &Locale, path: &std::path::Path) -> Result<bool> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let path_str = path.display().to_string();
+    if ext == "ftl" {
+        let content = read_text_file(&path_str)?;
+        let _ = catalog.add_ftl(locale.clone(), &content);
+        return Ok(true);
+    }
+    if ext == "ftlb" {
+        let bytes = read_binary_file(&path_str)?;
+        let _ = catalog.add_binary(locale.clone(), &bytes)?;
+        return Ok(true);
+    }
+    if ext == "json" {
+        return try_load_json_file(catalog, locale, &path_str);
+    }
+    if ext == "toml" {
+        return try_load_toml_file(catalog, locale, &path_str);
+    }
+    Ok(false)
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "json"))]
+fn try_load_json_file(catalog: &mut Catalog, locale: &Locale, path_str: &str) -> Result<bool> {
+    let content = read_text_file(path_str)?;
+    let _ = catalog.add_json(locale.clone(), &content)?;
+    Ok(true)
+}
+
+#[cfg(all(not(target_arch = "wasm32"), not(feature = "json")))]
+fn try_load_json_file(_catalog: &mut Catalog, _locale: &Locale, _path_str: &str) -> Result<bool> {
+    Ok(false)
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "toml"))]
+fn try_load_toml_file(catalog: &mut Catalog, locale: &Locale, path_str: &str) -> Result<bool> {
+    let content = read_text_file(path_str)?;
+    let _ = catalog.add_toml(locale.clone(), &content)?;
+    Ok(true)
+}
+
+#[cfg(all(not(target_arch = "wasm32"), not(feature = "toml")))]
+fn try_load_toml_file(_catalog: &mut Catalog, _locale: &Locale, _path_str: &str) -> Result<bool> {
+    Ok(false)
+}
+
+#[cfg(feature = "json")]
+fn flatten_json_value(prefix: &str, val: &json::Value, out: &mut Vec<(String, String)>) {
+    match val {
+        json::Value::String(s) => {
+            if !prefix.is_empty() {
+                out.push((prefix.to_string(), s.clone()));
+            }
+        }
+        json::Value::Object(map) => {
+            for (k, v) in map.iter() {
+                let next = if prefix.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{}-{}", prefix, k)
+                };
+                flatten_json_value(&next, v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(feature = "toml")]
+fn flatten_toml_table(prefix: &str, table: &toml::Table, out: &mut Vec<(String, String)>) {
+    for k in table.keys().iter() {
+        let next = if prefix.is_empty() {
+            k.clone()
+        } else {
+            format!("{}-{}", prefix, k)
+        };
+        if let Some(v) = table.get(k.as_str()) {
+            match v {
+                toml::Value::String(s) => out.push((next, s.clone())),
+                toml::Value::Table(sub) => flatten_toml_table(&next, sub, out),
+                _ => {}
+            }
+        }
+    }
+}

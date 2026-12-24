@@ -1,0 +1,83 @@
+//! Locale-aware list formatting (`"A, B, and C"`, `"A、B和C"`, `"A, B, or C"`).
+
+use crate::{
+    data::{ListPatterns, ListType, LocaleDataProvider, StaticDataProvider},
+    locale::Locale,
+};
+
+/// Formats sequences of items using locale-specific conjunction, disjunction, or unit patterns.
+///
+/// # Examples
+/// ```fero
+/// use i18n::{ListFormatter, ListType, Locale};
+///
+/// let en = ListFormatter::new(&Locale::en_us(), ListType::Conjunction);
+/// assert_eq!(en.format(&["Alice", "Bob", "Carol"]), "Alice, Bob, and Carol");
+///
+/// let zh = ListFormatter::new(&Locale::zh_cn(), ListType::Conjunction);
+/// assert_eq!(zh.format(&["苹果", "香蕉", "橙子"]), "苹果、香蕉和橙子");
+/// ```
+#[derive(Clone, Debug)]
+pub struct ListFormatter {
+    patterns: ListPatterns,
+}
+
+impl ListFormatter {
+    /// Creates a [`ListFormatter`] for `locale` and `list_type` using [`StaticDataProvider`].
+    pub fn new(locale: &Locale, list_type: ListType) -> ListFormatter {
+        ListFormatter::with_provider(locale, list_type, &StaticDataProvider)
+    }
+
+    /// Creates a [`ListFormatter`] backed by a custom [`LocaleDataProvider`].
+    pub fn with_provider(
+        locale: &Locale,
+        list_type: ListType,
+        provider: &dyn LocaleDataProvider,
+    ) -> ListFormatter {
+        ListFormatter {
+            patterns: provider.list_patterns(locale, list_type),
+        }
+    }
+
+    /// Formats a slice of string-like items into a single localized list string.
+    pub fn format<S: AsRef<str>>(&self, items: &[S]) -> String {
+        match items.len() {
+            0 => String::new(),
+            1 => items[0].as_ref().to_string(),
+            2 => apply_pair(&self.patterns.pair, items[0].as_ref(), items[1].as_ref()),
+            n => {
+                let mut acc =
+                    apply_pair(&self.patterns.start, items[0].as_ref(), items[1].as_ref());
+                for item in items[2..n - 1].iter() {
+                    acc = apply_pair(&self.patterns.middle, &acc, item.as_ref());
+                }
+                apply_pair(&self.patterns.end, &acc, items[n - 1].as_ref())
+            }
+        }
+    }
+}
+
+fn apply_pair(pattern: &str, a: &str, b: &str) -> String {
+    pattern.replace("{0}", a).replace("{1}", b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_conjunction_and_disjunction() {
+        let en = ListFormatter::new(&Locale::en_us(), ListType::Conjunction);
+        let empty: [&str; 0] = [];
+        assert_eq!(en.format(&empty), "");
+        assert_eq!(en.format(&["A"]), "A");
+        assert_eq!(en.format(&["A", "B"]), "A and B");
+        assert_eq!(en.format(&["A", "B", "C"]), "A, B, and C");
+
+        let zh = ListFormatter::new(&Locale::zh_cn(), ListType::Disjunction);
+        assert_eq!(zh.format(&["红", "绿", "蓝"]), "红、绿或蓝");
+
+        let de = ListFormatter::new(&Locale::parse("de").unwrap(), ListType::Conjunction);
+        assert_eq!(de.format(&["Eins", "Zwei", "Drei"]), "Eins, Zwei und Drei");
+    }
+}

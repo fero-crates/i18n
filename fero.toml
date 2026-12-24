@@ -1,0 +1,25 @@
+[package]
+name = "i18n"
+version = "0.1.0"
+description = "Full-featured internationalization (i18n) library for Fero with BCP 47 locale negotiation, CLDR plural rules, localized number/currency/date/relative-time/list/display-name/collation formatting, Mozilla Fluent (FTL) message engine, translation auditing, and pseudo-localization"
+license = "MIT"
+repository = "https://github.com/fero-crates/i18n"
+authors = ["Fero Contributors"]
+categories = ["internationalization", "localization", "text-processing"]
+keywords = ["i18n", "l10n", "fluent", "locale", "cldr"]
+
+[dependencies]
+chrono = { version = "0.1.4", optional = true }
+serde = { version = "0.1.4", optional = true }
+json = { version = "0.1.5", optional = true }
+toml = { version = "0.1.4", optional = true }
+
+[features]
+default = []
+chrono = ["dep:chrono"]
+serde = ["dep:serde"]
+json = ["dep:json"]
+toml = ["dep:toml"]
+
+[doc]
+all-features = true

@@ -1,0 +1,110 @@
+//! End-to-end runnable example showcasing BCP 47 negotiation, Mozilla Fluent messages, CLDR
+//! formatting, translation auditing, and pseudo-localization.
+
+use i18n::prelude::*;
+
+const EN_FTL: &str = r#"
+-brand = Fero Studio
+
+app-title = { -brand } — Workspace
+    .tooltip = Switch active project workspace
+
+notifications = { $count ->
+    [0] No unread notifications
+    [one] 1 unread notification
+   *[other] { $count } unread notifications
+}
+
+rank = Finished { $pos }{ NUMBER($pos, type: "ordinal") ->
+    [one] st
+    [two] nd
+    [few] rd
+   *[other] th
+} place
+
+checkout = Order total: { CURRENCY($price, currency: "USD") } ({ RELTIME($days, unit: "day") })
+team = Collaborators: { LIST($members, type: "conjunction") }
+"#;
+
+const ZH_FTL: &str = r#"
+-brand = Fero 工作台
+
+app-title = { -brand } — 工作区
+    .tooltip = 切换当前项目工作区
+
+notifications = { $count ->
+    [0] 暂无未读通知
+   *[other] 有 { $count } 条未读通知
+}
+
+rank = 获得第 { $pos } 名
+
+checkout = 订单总额：{ CURRENCY($price, currency: "CNY") }（{ RELTIME($days, unit: "day") }）
+team = 协作成员：{ LIST($members, type: "conjunction") }
+"#;
+
+const RU_FTL: &str = r#"
+-brand = Fero Studio
+
+app-title = { -brand } — Рабочая область
+    .tooltip = Переключить рабочую область
+
+notifications = { $count ->
+    [0] Нет непрочитанных уведомлений
+    [one] { $count } непрочитанное уведомление
+    [few] { $count } непрочитанных уведомления
+   *[many] { $count } непрочитанных уведомлений
+}
+
+rank = Занято { $pos }-е место
+
+checkout = Итого: { CURRENCY($price, currency: "RUB") } ({ RELTIME($days, unit: "day") })
+team = Участники: { LIST($members, type: "conjunction") }
+"#;
+
+fn main() {
+    let mut i18n = Catalog::new(Locale::en_us());
+    i18n.add_ftl(Locale::en_us(), EN_FTL);
+    i18n.add_ftl(Locale::zh_cn(), ZH_FTL);
+    i18n.add_ftl(Locale::parse("ru-RU").unwrap(), RU_FTL);
+
+    let audit = i18n.audit(&Locale::en_us());
+    println!("{}\n", audit);
+
+    let dt = DateTimeParts::ymd_hms(2026, 12, 24, 16, 45, 0);
+    let members = vec!["Alice".to_string(), "Bob".to_string(), "Carol".to_string()];
+
+    for header in ["en-US", "zh-CN, zh;q=0.9", "ru-RU"] {
+        let loc = i18n.set_locale_from_accept_language(header);
+        println!("=== Locale: {} (dir: {:?}) ===", loc, i18n.direction());
+        println!("  Title   : {}", i18n.t("app-title"));
+        println!("  Tooltip : {}", i18n.attr("app-title", "tooltip"));
+        println!("  Count=1 : {}", i18n.msg("notifications").arg("count", 1).format());
+        println!("  Count=3 : {}", i18n.msg("notifications").arg("count", 3).format());
+        println!("  Count=5 : {}", i18n.msg("notifications").arg("count", 5).format());
+        println!("  Rank=2  : {}", i18n.msg("rank").arg("pos", 2).format());
+        println!(
+            "  Checkout: {}",
+            i18n.msg("checkout")
+                .arg("price", 1234.5)
+                .arg("days", 2)
+                .format()
+        );
+        println!("  Team    : {}", i18n.msg("team").arg("members", members.clone()).format());
+        println!("  Compact : {}", i18n.format_compact(158000.0));
+        println!(
+            "  Date    : {}\n",
+            i18n.format_datetime(
+                &dt,
+                DateTimeFormatOptions::date_time(DateStyle::Full, TimeStyle::Short)
+            )
+        );
+    }
+
+    // Pseudo-localization preview for UI layout testing
+    i18n.set_locale(Locale::en_us());
+    i18n.set_pseudo(PseudoConfig::accented());
+    println!("=== Pseudo-Localization Preview ===");
+    println!("  {}", i18n.t("app-title"));
+    println!("  {}", i18n.msg("notifications").arg("count", 4).format());
+}

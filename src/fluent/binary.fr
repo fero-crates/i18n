@@ -1,0 +1,575 @@
+//! Compact, checksummed binary AST codec (`.ftlb`) for pre-compiled Mozilla Fluent resources.
+//!
+//! Format layout (`FTLB` v1):
+//! - Header (10 bytes): magic `b"FTLB"`, version `u16` LE (`1`), FNV-1a 32-bit payload checksum.
+//! - Payload: deduplicated UTF-8 string pool + varint-encoded Fluent AST entries (100% lossless for
+//!   messages, terms, attributes, select variants, function calls, and literals).
+
+use std::collections::HashMap;
+
+use crate::{
+    error::{Error, Result},
+    fluent::ast::{
+        Attribute, CallArguments, Entry, Expression, Message, NamedArgument, Pattern,
+        PatternElement, Term, Variant, VariantKey,
+    },
+};
+
+const MAGIC: [u8; 4] = [b'F', b'T', b'L', b'B'];
+const FORMAT_VERSION: u16 = 1;
+const MAX_NESTING_DEPTH: usize = 128;
+
+const ENTRY_MESSAGE: u8 = 0;
+const ENTRY_TERM: u8 = 1;
+
+const ELEM_TEXT: u8 = 0;
+const ELEM_PLACEABLE: u8 = 1;
+
+const EXPR_STRING: u8 = 0;
+const EXPR_NUMBER: u8 = 1;
+const EXPR_VAR: u8 = 2;
+const EXPR_MSG_REF: u8 = 3;
+const EXPR_TERM_REF: u8 = 4;
+const EXPR_FUNC_CALL: u8 = 5;
+const EXPR_SELECT: u8 = 6;
+
+const VARIANT_FLAG_DEFAULT: u8 = 1;
+const VARIANT_FLAG_NUMBER: u8 = 2;
+
+/// Encodes Fluent AST `entries` into a compact, checksummed `.ftlb` binary buffer.
+pub(crate) fn encode_entries(entries: &[Entry]) -> Vec<u8> {
+    let mut pool = StringPool::new();
+    let mut body = Vec::with_capacity(entries.len() * 32);
+
+    write_varint(&mut body, entries.len());
+    for entry in entries.iter() {
+        match entry {
+            Entry::Message(m) => {
+                body.push(ENTRY_MESSAGE);
+                write_sym(&mut body, &mut pool, &m.id);
+                match &m.value {
+                    Some(pat) => {
+                        body.push(1);
+                        encode_pattern(&mut body, &mut pool, pat);
+                    }
+                    None => body.push(0),
+                }
+                encode_attributes(&mut body, &mut pool, &m.attributes);
+            }
+            Entry::Term(t) => {
+                body.push(ENTRY_TERM);
+                write_sym(&mut body, &mut pool, &t.id);
+                encode_pattern(&mut body, &mut pool, &t.value);
+                encode_attributes(&mut body, &mut pool, &t.attributes);
+            }
+        }
+    }
+
+    // Assemble payload = string pool + encoded entry body
+    let mut payload = Vec::with_capacity(pool.total_bytes + body.len() + 16);
+    write_varint(&mut payload, pool.strings.len());
+    for s in pool.strings.iter() {
+        let bytes = s.as_bytes();
+        write_varint(&mut payload, bytes.len());
+        payload.extend_from_slice(bytes);
+    }
+    payload.extend_from_slice(&body);
+
+    let checksum = fnv1a_32(&payload);
+    let mut out = Vec::with_capacity(10 + payload.len());
+    out.extend_from_slice(&MAGIC);
+    out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+    out.extend_from_slice(&checksum.to_le_bytes());
+    out.extend_from_slice(&payload);
+    out
+}
+
+/// Decodes a `.ftlb` binary buffer back into Fluent AST entries after validating magic, version,
+/// checksum, bounds, and nesting depth.
+pub(crate) fn decode_entries(bytes: &[u8]) -> Result<Vec<Entry>> {
+    if bytes.len() < 10 {
+        return Err(bad_bin("binary resource shorter than 10-byte FTLB header"));
+    }
+    if bytes[0..4] != MAGIC {
+        return Err(bad_bin("invalid FTLB magic header"));
+    }
+    let version = u16::from_le_bytes([bytes[4], bytes[5]]);
+    if version != FORMAT_VERSION {
+        return Err(bad_bin(
+            &format!(
+            "unsupported FTLB version {} (expected {})",
+            version, FORMAT_VERSION
+        ),
+        ));
+    }
+    let expected_crc = u32::from_le_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]);
+    let payload = &bytes[10..];
+    let actual_crc = fnv1a_32(payload);
+    if actual_crc != expected_crc {
+        return Err(bad_bin(
+            &format!(
+            "FTLB checksum mismatch (expected {:#010x}, got {:#010x})",
+            expected_crc, actual_crc
+        ),
+        ));
+    }
+
+    let mut cur = Cursor::new(payload);
+    let pool_len = cur.read_varint()?;
+    let mut pool: Vec<&str> = Vec::with_capacity(pool_len.min(1024));
+    for _ in 0..pool_len {
+        let slen = cur.read_varint()?;
+        let slice = cur.read_bytes(slen)?;
+        let s = std::str::from_utf8(slice)
+            .map_err(|e| bad_bin(&format!("invalid UTF-8 in FTLB string pool: {}", e)))?;
+        pool.push(s);
+    }
+
+    let entry_count = cur.read_varint()?;
+    let mut entries = Vec::with_capacity(entry_count.min(1024));
+    for _ in 0..entry_count {
+        let tag = cur.read_u8()?;
+        match tag {
+            ENTRY_MESSAGE => {
+                let id = cur.read_sym(&pool)?;
+                let has_val = cur.read_u8()?;
+                let value = match has_val {
+                    0 => None,
+                    1 => Some(decode_pattern(&mut cur, &pool, 0)?),
+                    _ => return Err(bad_bin("invalid boolean flag for message value")),
+                };
+                let attributes = decode_attributes(&mut cur, &pool, 0)?;
+                entries.push(Entry::Message(Message {
+                    id,
+                    value,
+                    attributes,
+                }));
+            }
+            ENTRY_TERM => {
+                let id = cur.read_sym(&pool)?;
+                let value = decode_pattern(&mut cur, &pool, 0)?;
+                let attributes = decode_attributes(&mut cur, &pool, 0)?;
+                entries.push(Entry::Term(Term {
+                    id,
+                    value,
+                    attributes,
+                }));
+            }
+            other => {
+                return Err(bad_bin(&format!("unknown FTLB entry tag {}", other)));
+            }
+        }
+    }
+
+    if cur.pos != payload.len() {
+        return Err(bad_bin("trailing unread bytes in FTLB payload"));
+    }
+    Ok(entries)
+}
+
+struct StringPool {
+    index: HashMap<String, usize>,
+    strings: Vec<String>,
+    total_bytes: usize,
+}
+
+impl StringPool {
+    fn new() -> StringPool {
+        StringPool {
+            index: HashMap::new(),
+            strings: Vec::new(),
+            total_bytes: 0,
+        }
+    }
+
+    fn intern(&mut self, s: &str) -> usize {
+        if let Some(&id) = self.index.get(s) {
+            return id;
+        }
+        let id = self.strings.len();
+        self.total_bytes += s.len() + 2;
+        self.strings.push(s.to_string());
+        self.index.insert(s.to_string(), id);
+        id
+    }
+}
+
+fn write_sym(buf: &mut Vec<u8>, pool: &mut StringPool, s: &str) {
+    let idx = pool.intern(s);
+    write_varint(buf, idx);
+}
+
+fn write_opt_sym(buf: &mut Vec<u8>, pool: &mut StringPool, opt: &Option<String>) {
+    match opt {
+        Some(s) => {
+            buf.push(1);
+            write_sym(buf, pool, s);
+        }
+        None => buf.push(0),
+    }
+}
+
+fn write_varint(buf: &mut Vec<u8>, mut v: usize) {
+    loop {
+        let mut byte = (v & 0x7F) as u8;
+        v >>= 7;
+        if v != 0 {
+            byte |= 0x80;
+        }
+        buf.push(byte);
+        if v == 0 {
+            break;
+        }
+    }
+}
+
+fn encode_attributes(buf: &mut Vec<u8>, pool: &mut StringPool, attrs: &[Attribute]) {
+    write_varint(buf, attrs.len());
+    for a in attrs.iter() {
+        write_sym(buf, pool, &a.id);
+        encode_pattern(buf, pool, &a.value);
+    }
+}
+
+fn encode_pattern(buf: &mut Vec<u8>, pool: &mut StringPool, pat: &Pattern) {
+    write_varint(buf, pat.elements.len());
+    for el in pat.elements.iter() {
+        match el {
+            PatternElement::Text(t) => {
+                buf.push(ELEM_TEXT);
+                write_sym(buf, pool, t);
+            }
+            PatternElement::Placeable(expr) => {
+                buf.push(ELEM_PLACEABLE);
+                encode_expr(buf, pool, expr);
+            }
+        }
+    }
+}
+
+fn encode_call_args(buf: &mut Vec<u8>, pool: &mut StringPool, args: &CallArguments) {
+    write_varint(buf, args.positional.len());
+    for p in args.positional.iter() {
+        encode_expr(buf, pool, p);
+    }
+    write_varint(buf, args.named.len());
+    for na in args.named.iter() {
+        write_sym(buf, pool, &na.name);
+        encode_expr(buf, pool, &na.value);
+    }
+}
+
+fn encode_expr(buf: &mut Vec<u8>, pool: &mut StringPool, expr: &Expression) {
+    match expr {
+        Expression::StringLiteral(s) => {
+            buf.push(EXPR_STRING);
+            write_sym(buf, pool, s);
+        }
+        Expression::NumberLiteral { raw, value } => {
+            buf.push(EXPR_NUMBER);
+            write_sym(buf, pool, raw);
+            buf.extend_from_slice(&value.to_le_bytes());
+        }
+        Expression::VariableRef(name) => {
+            buf.push(EXPR_VAR);
+            write_sym(buf, pool, name);
+        }
+        Expression::MessageRef { id, attribute } => {
+            buf.push(EXPR_MSG_REF);
+            write_sym(buf, pool, id);
+            write_opt_sym(buf, pool, attribute);
+        }
+        Expression::TermRef {
+            id,
+            attribute,
+            arguments,
+        } => {
+            buf.push(EXPR_TERM_REF);
+            write_sym(buf, pool, id);
+            write_opt_sym(buf, pool, attribute);
+            match arguments {
+                Some(args) => {
+                    buf.push(1);
+                    encode_call_args(buf, pool, args);
+                }
+                None => buf.push(0),
+            }
+        }
+        Expression::FunctionCall { name, arguments } => {
+            buf.push(EXPR_FUNC_CALL);
+            write_sym(buf, pool, name);
+            encode_call_args(buf, pool, arguments);
+        }
+        Expression::Select { selector, variants } => {
+            buf.push(EXPR_SELECT);
+            encode_expr(buf, pool, selector);
+            write_varint(buf, variants.len());
+            for v in variants.iter() {
+                let mut flags = 0u8;
+                if v.default {
+                    flags |= VARIANT_FLAG_DEFAULT;
+                }
+                match &v.key {
+                    VariantKey::Identifier(k) => {
+                        buf.push(flags);
+                        write_sym(buf, pool, k);
+                    }
+                    VariantKey::Number { raw, value } => {
+                        flags |= VARIANT_FLAG_NUMBER;
+                        buf.push(flags);
+                        write_sym(buf, pool, raw);
+                        buf.extend_from_slice(&value.to_le_bytes());
+                    }
+                }
+                encode_pattern(buf, pool, &v.value);
+            }
+        }
+    }
+}
+
+struct Cursor<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn new(data: &'a [u8]) -> Cursor<'a> {
+        Cursor { data, pos: 0 }
+    }
+
+    fn read_u8(&mut self) -> Result<u8> {
+        if self.pos >= self.data.len() {
+            return Err(bad_bin("unexpected end of FTLB stream"));
+        }
+        let b = self.data[self.pos];
+        self.pos += 1;
+        Ok(b)
+    }
+
+    fn read_bytes(&mut self, len: usize) -> Result<&'a [u8]> {
+        let end = self
+            .pos
+            .checked_add(len)
+            .ok_or_else(|| bad_bin("FTLB length overflow"))?;
+        if end > self.data.len() {
+            return Err(bad_bin("unexpected end of FTLB stream"));
+        }
+        let slice = &self.data[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn read_f64(&mut self) -> Result<f64> {
+        let b = self.read_bytes(8)?;
+        Ok(f64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
+
+    fn read_varint(&mut self) -> Result<usize> {
+        let mut result: usize = 0;
+        let mut shift: u32 = 0;
+        for _ in 0..10 {
+            let b = self.read_u8()?;
+            let low = (b & 0x7F) as usize;
+            if shift >= usize::BITS {
+                return Err(bad_bin("FTLB varint overflow"));
+            }
+            result |= low << shift;
+            if (b & 0x80) == 0 {
+                return Ok(result);
+            }
+            shift += 7;
+        }
+        Err(bad_bin("FTLB varint exceeded maximum length"))
+    }
+
+    fn read_sym(&mut self, pool: &[&str]) -> Result<String> {
+        let idx = self.read_varint()?;
+        pool.get(idx)
+            .map(|s| (*s).to_string())
+            .ok_or_else(|| bad_bin(&format!("FTLB string pool index {} out of bounds", idx)))
+    }
+
+    fn read_opt_sym(&mut self, pool: &[&str]) -> Result<Option<String>> {
+        match self.read_u8()? {
+            0 => Ok(None),
+            1 => Ok(Some(self.read_sym(pool)?)),
+            _ => Err(bad_bin("invalid optional symbol flag in FTLB")),
+        }
+    }
+}
+
+fn decode_attributes(cur: &mut Cursor<'_>, pool: &[&str], depth: usize) -> Result<Vec<Attribute>> {
+    let count = cur.read_varint()?;
+    let mut attrs = Vec::with_capacity(count.min(32));
+    for _ in 0..count {
+        let id = cur.read_sym(pool)?;
+        let value = decode_pattern(cur, pool, depth + 1)?;
+        attrs.push(Attribute { id, value });
+    }
+    Ok(attrs)
+}
+
+fn decode_pattern(cur: &mut Cursor<'_>, pool: &[&str], depth: usize) -> Result<Pattern> {
+    if depth > MAX_NESTING_DEPTH {
+        return Err(bad_bin("FTLB nesting depth limit exceeded"));
+    }
+    let count = cur.read_varint()?;
+    let mut elements = Vec::with_capacity(count.min(64));
+    for _ in 0..count {
+        match cur.read_u8()? {
+            ELEM_TEXT => elements.push(PatternElement::Text(cur.read_sym(pool)?)),
+            ELEM_PLACEABLE => {
+                elements.push(PatternElement::Placeable(decode_expr(
+                    cur,
+                    pool,
+                    depth + 1,
+                )?));
+            }
+            other => {
+                return Err(bad_bin(
+                    &format!(
+                    "unknown FTLB pattern element tag {}",
+                    other
+                ),
+                ));
+            }
+        }
+    }
+    Ok(Pattern { elements })
+}
+
+fn decode_call_args(cur: &mut Cursor<'_>, pool: &[&str], depth: usize) -> Result<CallArguments> {
+    let pos_len = cur.read_varint()?;
+    let mut positional = Vec::with_capacity(pos_len.min(16));
+    for _ in 0..pos_len {
+        positional.push(decode_expr(cur, pool, depth + 1)?);
+    }
+    let named_len = cur.read_varint()?;
+    let mut named = Vec::with_capacity(named_len.min(16));
+    for _ in 0..named_len {
+        let name = cur.read_sym(pool)?;
+        let value = decode_expr(cur, pool, depth + 1)?;
+        named.push(NamedArgument { name, value });
+    }
+    Ok(CallArguments { positional, named })
+}
+
+fn decode_expr(cur: &mut Cursor<'_>, pool: &[&str], depth: usize) -> Result<Expression> {
+    if depth > MAX_NESTING_DEPTH {
+        return Err(bad_bin("FTLB nesting depth limit exceeded"));
+    }
+    match cur.read_u8()? {
+        EXPR_STRING => Ok(Expression::StringLiteral(cur.read_sym(pool)?)),
+        EXPR_NUMBER => {
+            let raw = cur.read_sym(pool)?;
+            let value = cur.read_f64()?;
+            Ok(Expression::NumberLiteral { raw, value })
+        }
+        EXPR_VAR => Ok(Expression::VariableRef(cur.read_sym(pool)?)),
+        EXPR_MSG_REF => {
+            let id = cur.read_sym(pool)?;
+            let attribute = cur.read_opt_sym(pool)?;
+            Ok(Expression::MessageRef { id, attribute })
+        }
+        EXPR_TERM_REF => {
+            let id = cur.read_sym(pool)?;
+            let attribute = cur.read_opt_sym(pool)?;
+            let arguments = match cur.read_u8()? {
+                0 => None,
+                1 => Some(decode_call_args(cur, pool, depth + 1)?),
+                _ => return Err(bad_bin("invalid term arguments flag in FTLB")),
+            };
+            Ok(Expression::TermRef {
+                id,
+                attribute,
+                arguments,
+            })
+        }
+        EXPR_FUNC_CALL => {
+            let name = cur.read_sym(pool)?;
+            let arguments = decode_call_args(cur, pool, depth + 1)?;
+            Ok(Expression::FunctionCall { name, arguments })
+        }
+        EXPR_SELECT => {
+            let selector = Box::new(decode_expr(cur, pool, depth + 1)?);
+            let var_count = cur.read_varint()?;
+            let mut variants = Vec::with_capacity(var_count.min(32));
+            for _ in 0..var_count {
+                let flags = cur.read_u8()?;
+                let default = (flags & VARIANT_FLAG_DEFAULT) != 0;
+                let key = if (flags & VARIANT_FLAG_NUMBER) != 0 {
+                    let raw = cur.read_sym(pool)?;
+                    let value = cur.read_f64()?;
+                    VariantKey::Number { raw, value }
+                } else {
+                    VariantKey::Identifier(cur.read_sym(pool)?)
+                };
+                let value = decode_pattern(cur, pool, depth + 1)?;
+                variants.push(Variant {
+                    key,
+                    value,
+                    default,
+                });
+            }
+            Ok(Expression::Select { selector, variants })
+        }
+        other => Err(bad_bin(&format!("unknown FTLB expression tag {}", other))),
+    }
+}
+
+fn fnv1a_32(data: &[u8]) -> u32 {
+    let mut hash: u32 = 0x811c_9dc5;
+    for &b in data.iter() {
+        hash ^= b as u32;
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
+}
+
+fn bad_bin(msg: &str) -> Error {
+    Error::InvalidResource {
+        format: "ftlb".to_string(),
+        message: msg.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fluent::parser::parse_ftl;
+
+    #[test]
+    fn binary_codec_roundtrip_and_checksum_validation() {
+        let src = r#"
+# Comment stripped in binary
+-brand = Fero Studio
+    .gender = neuter
+
+welcome = Welcome to { -brand(case: "nom") }, { $user }!
+    .tooltip = Launch { -brand }
+
+files = { $count ->
+    [0] None
+    [one] 1 file
+   *[other] { NUMBER($count, minimumFractionDigits: 0) } files
+}
+"#;
+        let (entries, diags) = parse_ftl(src);
+        assert!(diags.is_empty());
+        let bytes = encode_entries(&entries);
+        assert!(bytes.starts_with(b"FTLB"));
+        let decoded = decode_entries(&bytes).unwrap();
+        assert_eq!(decoded, entries);
+
+        // Corrupt a payload byte -> checksum must reject it
+        let mut corrupted = bytes.clone();
+        let last = corrupted.len() - 1;
+        corrupted[last] ^= 0xFF;
+        assert!(decode_entries(&corrupted).is_err());
+
+        // Truncated header -> rejected
+        assert!(decode_entries(b"FTL").is_err());
+    }
+}

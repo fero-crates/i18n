@@ -1,0 +1,374 @@
+//! End-to-end integration tests for the `i18n` crate.
+
+use std::cmp::Ordering;
+
+use i18n::prelude::*;
+
+#[test]
+fn test_locale_parsing_negotiation_and_fallback_chains() {
+    let tw = Locale::parse("zh-TW").unwrap();
+    assert_eq!(tw.maximize().to_string(), "zh-Hant-TW");
+    assert_eq!(tw.direction(), TextDirection::Ltr);
+
+    let hk = Locale::parse("zh-HK").unwrap();
+    let chain: Vec<String> = hk
+        .fallback_chain()
+        .into_iter()
+        .map(|l| l.to_string())
+        .collect();
+    assert!(chain.contains(&"zh-Hant-TW".to_string()));
+    assert!(chain.contains(&"zh-Hant".to_string()));
+    assert!(!chain.contains(&"zh-Hans-CN".to_string()));
+
+    let au = Locale::parse("en-AU").unwrap();
+    let au_chain: Vec<String> = au
+        .fallback_chain()
+        .into_iter()
+        .map(|l| l.to_string())
+        .collect();
+    assert_eq!(au_chain[0], "en-AU");
+    assert!(au_chain.contains(&"en-GB".to_string()));
+
+    let mut cat = Catalog::new(Locale::en_us());
+    cat.add_ftl(
+        Locale::en_us(),
+        "color = color\nonly-en = English default\n",
+    );
+    cat.add_ftl(Locale::en_gb(), "color = colour\n");
+    cat.add_ftl(Locale::zh_cn(), "color = 颜色\n");
+    cat.add_ftl(Locale::zh_tw(), "color = 顏色\n");
+
+    // Australian English negotiates to en-GB, falling back to en-US for missing keys
+    let chosen = cat.set_locale_from_accept_language("en-AU, en;q=0.8");
+    assert_eq!(chosen.to_string(), "en-GB");
+    assert_eq!(cat.t("color"), "colour");
+    assert_eq!(cat.t("only-en"), "English default");
+
+    // Hong Kong Chinese negotiates to zh-Hant-TW, NOT zh-Hans-CN!
+    let chosen_hk = cat.set_locale_from_accept_language("zh-HK;q=0.95, zh-CN;q=0.5");
+    assert_eq!(chosen_hk.to_string(), "zh-Hant-TW");
+    assert_eq!(cat.t("color"), "顏色");
+}
+
+#[test]
+fn test_fluent_multidimensional_select_terms_and_custom_functions() {
+    let mut cat = Catalog::new(Locale::en_us());
+    cat.add_function("UPPER", |pos, _named, _loc| {
+        let s = pos.first().and_then(FluentValue::as_str).unwrap_or("");
+        FluentValue::String(s.to_uppercase())
+    });
+
+    cat.add_ftl(
+        Locale::en_us(),
+        r#"
+-app = Fero IDE
+    .gender = neuter
+
+# Multiline block with common-indent dedent
+banner =
+    Welcome to { UPPER($env) }
+    Powered by { -app }
+
+photo-upload = { $gender ->
+    [male] { $user } uploaded { $count ->
+        [one] 1 photo
+       *[other] { $count } photos
+    } to his gallery.
+    [female] { $user } uploaded { $count ->
+        [one] 1 photo
+       *[other] { $count } photos
+    } to her gallery.
+   *[other] { $user } uploaded { $count } photos.
+}
+
+summary = Updated { RELTIME($mins, unit: "minute") } with { LIST($tags, type: "conjunction") }.
+"#,
+    );
+
+    let banner = cat.msg("banner").arg("env", "prod").format();
+    assert_eq!(banner, "Welcome to PROD\nPowered by Fero IDE");
+
+    let male_1 = cat
+        .msg("photo-upload")
+        .arg("user", "Leo")
+        .arg("gender", "male")
+        .arg("count", 1)
+        .format();
+    assert_eq!(male_1, "Leo uploaded 1 photo to his gallery.");
+
+    let female_4 = cat
+        .msg("photo-upload")
+        .arg("user", "Maya")
+        .arg("gender", "female")
+        .arg("count", 4)
+        .format();
+    assert_eq!(female_4, "Maya uploaded 4 photos to her gallery.");
+
+    let summary = cat
+        .msg("summary")
+        .arg("mins", -5)
+        .arg(
+            "tags",
+            vec!["UI".to_string(), "Layout".to_string(), "i18n".to_string()],
+        )
+        .format();
+    assert_eq!(summary, "Updated 5 minutes ago with UI, Layout, and i18n.");
+}
+
+#[test]
+fn test_parameterized_terms_and_grammatical_gender() {
+    let mut cat = Catalog::new(Locale::parse("de-DE").unwrap());
+    cat.add_ftl(
+        Locale::parse("de-DE").unwrap(),
+        r#"
+-projekt = { $case ->
+    [dative] dem Projekt
+   *[nominative] das Projekt
+}
+    .gender = neuter
+
+opened = Datei in { -projekt(case: "dative") } geöffnet.
+article = { -projekt.gender ->
+    [masculine] Der
+    [feminine] Die
+   *[neuter] Das
+} Element ist bereit.
+"#,
+    );
+
+    assert_eq!(cat.t("opened"), "Datei in dem Projekt geöffnet.");
+    assert_eq!(cat.t("article"), "Das Element ist bereit.");
+}
+
+#[test]
+fn test_direct_formatters_custom_provider_and_collation() {
+    let mut cat = Catalog::new(Locale::zh_cn());
+    assert_eq!(cat.format_number(1234567.5), "1,234,567.5");
+    assert_eq!(cat.format_currency(99.5, "CNY"), "¥99.50");
+    assert_eq!(cat.format_compact(25000.0), "2.5万");
+    assert_eq!(cat.format_relative(2, RelativeUnit::Day), "后天");
+    assert_eq!(
+        cat.format_list(&["中文", "日语", "韩语"], ListType::Conjunction),
+        "中文、日语和韩语"
+    );
+    assert_eq!(
+        cat.display_name(DisplayNameKind::Language, "ja").as_deref(),
+        Some("日语")
+    );
+
+    let dt = DateTimeParts::ymd_hms(2026, 12, 24, 18, 30, 0);
+    assert_eq!(
+        cat.format_datetime(
+            &dt,
+            DateTimeFormatOptions::date_time(DateStyle::Long, TimeStyle::Short)
+        ),
+        "2026年12月24日 18:30"
+    );
+
+    // Custom LocaleDataProvider override
+    let mut custom = CustomDataProvider::new();
+    let mut syms = NumberSymbols::en_us();
+    syms.group = "_".to_string();
+    custom.set_number_symbols(&Locale::zh_cn(), syms);
+    cat.set_data_provider(custom);
+    assert_eq!(cat.format_number(1000000.0), "1_000_000");
+
+    // Collator natural numeric sort
+    let col = cat.collator(CollatorOptions::default().numeric(true));
+    assert_eq!(col.compare("level2", "level10"), Ordering::Less);
+}
+
+#[test]
+fn test_audit_detects_missing_keys_vars_attrs_and_broken_refs() {
+    let mut cat = Catalog::new(Locale::en_us());
+    cat.add_ftl(
+        Locale::en_us(),
+        r#"
+-brand = Fero
+greeting = Hello { $name }, welcome to { -brand }!
+    .tooltip = Greeting banner
+save-btn = Save
+"#,
+    );
+    cat.add_ftl(
+        Locale::zh_cn(),
+        r#"
+greeting = 你好 { $user }，欢迎来到 { -unknown-brand }！
+extra-key = 多出来的词条
+"#,
+    );
+
+    let report = cat.audit(&Locale::en_us());
+    assert!(!report.is_clean());
+    let zh_issues = report.issues_for(&Locale::zh_cn());
+    let kinds: Vec<AuditIssueKind> = zh_issues.iter().map(|i| i.kind).collect();
+    assert!(kinds.contains(&AuditIssueKind::MissingMessage)); // save-btn
+    assert!(kinds.contains(&AuditIssueKind::ExtraMessage)); // extra-key
+    assert!(kinds.contains(&AuditIssueKind::MissingAttribute)); // greeting.tooltip
+    assert!(kinds.contains(&AuditIssueKind::MismatchedVariables)); // $user vs $name
+    assert!(kinds.contains(&AuditIssueKind::BrokenTermRef)); // -unknown-brand
+}
+
+#[test]
+fn test_pseudo_localization_on_catalog() {
+    let mut cat = Catalog::new(Locale::en_us());
+    cat.add_ftl(Locale::en_us(), "btn-save = Save Changes\n");
+    cat.set_pseudo(PseudoConfig::accented());
+    let rendered = cat.t("btn-save");
+    assert!(rendered.starts_with("[! "));
+    assert!(rendered.ends_with(" !]"));
+    assert!(rendered.chars().count() > "Save Changes".len() + 6);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn test_external_dir_loading_layered_override_and_hot_reload() {
+    let base_dir = std::env::temp_dir().join("fero_i18n_test_locales");
+    let en_dir = base_dir.join("en-US");
+    let _ = std::fs::remove_dir_all(&base_dir);
+    std::fs::create_dir_all(&en_dir).unwrap();
+    std::fs::write(en_dir.join("common.ftl"), "title = External Title\n").unwrap();
+    std::fs::write(base_dir.join("zh-CN.ftl"), "title = 外部标题\n").unwrap();
+
+    // Embedded default + external override
+    let mut cat = Catalog::new(Locale::en_us());
+    cat.add_ftl(
+        Locale::en_us(),
+        "title = Embedded Title\nfallback-only = Kept From Embedded\n",
+    );
+    let count = cat.load_dir(&base_dir.display().to_string()).unwrap();
+    assert_eq!(count, 2);
+    assert_eq!(cat.t("title"), "External Title");
+    assert_eq!(cat.t("fallback-only"), "Kept From Embedded");
+
+    cat.set_locale(Locale::zh_cn());
+    assert_eq!(cat.t("title"), "外部标题");
+
+    // Hot-reload after modifying external file
+    std::fs::write(base_dir.join("zh-CN.ftl"), "title = 热重载新标题\n").unwrap();
+    cat.reload_dir(&base_dir.display().to_string()).unwrap();
+    assert_eq!(cat.t("title"), "热重载新标题");
+
+    let _ = std::fs::remove_dir_all(&base_dir);
+}
+
+#[test]
+fn test_ftlb_binary_compile_decode_and_dir_loading() {
+    let mut src_cat = Catalog::new(Locale::en_us());
+    src_cat.add_ftl(
+        Locale::en_us(),
+        r#"
+# Comments and blank lines should be stripped from .ftlb
+-brand = Fero Studio
+    .gender = neuter
+
+welcome = Welcome to { -brand }, { $user }!
+    .tooltip = Launch { -brand }
+
+files = { $count ->
+    [0] No files
+    [one] 1 file
+   *[other] { $count } files
+}
+price = Total: { CURRENCY($amount, currency: "USD") }
+"#,
+    );
+
+    let bin = src_cat.export_binary(&Locale::en_us()).unwrap();
+    assert!(bin.starts_with(b"FTLB"));
+
+    let mut dst_cat = Catalog::new(Locale::en_us());
+    let loaded = dst_cat.add_binary(Locale::en_us(), &bin).unwrap();
+    assert_eq!(loaded, 4);
+    assert_eq!(
+        dst_cat.msg("welcome").arg("user", "Ada").format(),
+        "Welcome to Fero Studio, Ada!"
+    );
+    assert_eq!(dst_cat.attr("welcome", "tooltip"), "Launch Fero Studio");
+    assert_eq!(dst_cat.msg("files").arg("count", 1).format(), "1 file");
+    assert_eq!(dst_cat.msg("files").arg("count", 5).format(), "5 files");
+    assert_eq!(
+        dst_cat.msg("price").arg("amount", 49.9).format(),
+        "Total: $49.90"
+    );
+
+    // Corrupted checksum must return Err, never panic
+    let mut bad = bin.clone();
+    bad[10] ^= 0x55;
+    assert!(dst_cat.add_binary(Locale::en_us(), &bad).is_err());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn test_ftlb_binary_dir_loading() {
+    let mut src_cat = Catalog::new(Locale::en_us());
+    src_cat.add_ftl(Locale::en_us(), "welcome = Welcome, { $user }!\n");
+    let bin = src_cat.export_binary(&Locale::en_us()).unwrap();
+
+    let dir = std::env::temp_dir().join("fero_i18n_test_ftlb_dir");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("en-US.ftlb"), &bin).unwrap();
+
+    let mut file_cat = Catalog::new(Locale::en_us());
+    let n = file_cat.load_dir(&dir.display().to_string()).unwrap();
+    assert_eq!(n, 1);
+    assert_eq!(
+        file_cat.msg("welcome").arg("user", "Kai").format(),
+        "Welcome, Kai!"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "chrono")]
+#[test]
+fn test_chrono_interop() {
+    use chrono::{TimeZone, Utc};
+    let dt = Utc.with_ymd_and_hms(2026, 12, 24, 9, 15, 0).unwrap();
+    let parts = DateTimeParts::from(dt);
+    let fmt = DateTimeFormatter::new(
+        &Locale::en_us(),
+        DateTimeFormatOptions::date_time(DateStyle::Medium, TimeStyle::Short),
+    );
+    assert_eq!(fmt.format(&parts), "Dec 24, 2026, 9:15 AM");
+}
+
+#[cfg(feature = "json")]
+#[test]
+fn test_json_resource_loader() {
+    let mut cat = Catalog::new(Locale::en_us());
+    let n = cat
+        .add_json(
+            Locale::en_us(),
+            r#"{"login": {"title": "Sign In", "hint": "Enter email"}}"#,
+        )
+        .unwrap();
+    assert_eq!(n, 2);
+    assert_eq!(cat.t("login-title"), "Sign In");
+    assert_eq!(cat.t("login-hint"), "Enter email");
+}
+
+#[cfg(feature = "toml")]
+#[test]
+fn test_toml_resource_loader() {
+    let mut cat = Catalog::new(Locale::zh_cn());
+    let n = cat
+        .add_toml(
+            Locale::zh_cn(),
+            "[menu]\nfile = \"文件\"\nedit = \"编辑\"\n",
+        )
+        .unwrap();
+    assert_eq!(n, 2);
+    assert_eq!(cat.t("menu-file"), "文件");
+    assert_eq!(cat.t("menu-edit"), "编辑");
+}
+
+#[cfg(all(feature = "serde", feature = "json"))]
+#[test]
+fn test_locale_serde_roundtrip() {
+    let loc = Locale::parse("zh-Hant-TW-u-nu-latn").unwrap();
+    let encoded = json::to_string(&loc).unwrap();
+    assert_eq!(encoded, "\"zh-Hant-TW-u-nu-latn\"");
+    let decoded: Locale = json::from_str(&encoded).unwrap();
+    assert_eq!(decoded, loc);
+}

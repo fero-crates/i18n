@@ -1,0 +1,79 @@
+//! Performance benchmarks for locale negotiation, CLDR pluralization, formatting, and Fluent
+//! parsing/evaluation.
+
+use i18n::prelude::*;
+
+const SAMPLE_FTL: &str = r#"
+-brand = Fero Engine
+welcome = Welcome to { -brand }, { $user }!
+    .tooltip = Click to launch { -brand }
+files = { $count ->
+    [0] No files selected
+    [one] 1 file selected
+   *[other] { $count } files selected
+}
+price = Total: { CURRENCY($amount, currency: "USD") }
+"#;
+
+#[bench]
+fn bench_locale_parse_and_negotiate() {
+    let avail = vec![
+        Locale::en_us(),
+        Locale::en_gb(),
+        Locale::zh_cn(),
+        Locale::zh_tw(),
+        Locale::ja_jp(),
+    ];
+    for _ in 0..200 {
+        let req = parse_accept_language("zh-HK;q=0.9, en-AU;q=0.8, en-US;q=0.7");
+        let matched = LocaleNegotiator::best_match(&req, &avail, &Locale::en_us());
+        assert_eq!(matched.language(), "zh");
+    }
+}
+
+#[bench]
+fn bench_fluent_parse_resource() {
+    for _ in 0..200 {
+        let res = FluentResource::parse(SAMPLE_FTL);
+        assert_eq!(res.entry_count(), 4);
+    }
+}
+
+#[bench]
+fn bench_fluent_decode_binary_ftlb() {
+    let bin = FluentResource::parse(SAMPLE_FTL).to_bytes();
+    for _ in 0..200 {
+        let res = FluentResource::from_bytes(&bin).unwrap();
+        assert_eq!(res.entry_count(), 4);
+    }
+}
+
+#[bench]
+fn bench_fluent_format_plural_and_currency() {
+    let mut cat = Catalog::new(Locale::en_us());
+    cat.add_ftl(Locale::en_us(), SAMPLE_FTL);
+    for i in 0..500 {
+        let s = cat.msg("files").arg("count", i).format();
+        assert!(!s.is_empty());
+        let p = cat.msg("price").arg("amount", 1234.56).format();
+        assert!(!p.is_empty());
+    }
+}
+
+#[bench]
+fn bench_number_and_datetime_formatters() {
+    let num_fmt = NumberFormatter::with_options(
+        &Locale::parse("de-DE").unwrap(),
+        NumberFormatOptions::currency("EUR"),
+    );
+    let dt_fmt = DateTimeFormatter::new(
+        &Locale::zh_cn(),
+        DateTimeFormatOptions::date_time(DateStyle::Full, TimeStyle::Medium),
+    );
+    let dt = DateTimeParts::ymd_hms(2026, 12, 24, 15, 30, 45);
+    for _ in 0..500 {
+        let a = num_fmt.format(987654.32);
+        let b = dt_fmt.format(&dt);
+        assert!(!a.is_empty() && !b.is_empty());
+    }
+}

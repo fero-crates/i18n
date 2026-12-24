@@ -1,0 +1,619 @@
+//! Runtime evaluator for Fluent AST patterns, select expressions, terms, attributes, and
+//! localized built-in/custom functions.
+
+use crate::{
+    data::{ListType, RelativeUnit},
+    error::{Diagnostic, DiagnosticKind},
+    fluent::{
+        FluentArgs, FluentBundle, FluentValue,
+        ast::{CallArguments, Expression, Pattern, PatternElement, VariantKey},
+    },
+    format::{
+        CompactDisplay, CurrencyDisplay, CurrencySign, DateStyle, DateTimeFormatOptions,
+        DateTimeFormatter, ListFormatter, NumberFormatOptions, NumberFormatter, NumberStyle,
+        RelativeTimeFormatter, RelativeTimeNumeric, TimeStyle,
+    },
+    plural::{PluralCategory, PluralOperands, PluralRuleType, PluralRules},
+};
+
+const FSI: &str = "\u{2068}";
+const PDI: &str = "\u{2069}";
+
+pub(crate) struct EvalContext<'a> {
+    pub(crate) bundle: &'a FluentBundle,
+    pub(crate) args: &'a FluentArgs,
+    pub(crate) local_args: Option<FluentArgs>,
+    pub(crate) diagnostics: &'a mut Vec<Diagnostic>,
+    pub(crate) active_stack: Vec<String>,
+}
+
+impl<'a> EvalContext<'a> {
+    pub(crate) fn new(
+        bundle: &'a FluentBundle,
+        args: &'a FluentArgs,
+        diagnostics: &'a mut Vec<Diagnostic>,
+    ) -> EvalContext<'a> {
+        EvalContext {
+            bundle,
+            args,
+            local_args: None,
+            diagnostics,
+            active_stack: Vec::new(),
+        }
+    }
+
+    fn lookup_var(&self, name: &str) -> Option<&FluentValue> {
+        if let Some(ref local) = self.local_args {
+            if let Some(v) = local.get(name) {
+                return Some(v);
+            }
+        }
+        self.args.get(name)
+    }
+
+    pub(crate) fn eval_pattern(&mut self, pattern: &Pattern) -> String {
+        let isolate = self.bundle.use_isolating && pattern.elements.len() > 1;
+        let mut out = String::new();
+        for elem in pattern.elements.iter() {
+            match elem {
+                PatternElement::Text(t) => out.push_str(t),
+                PatternElement::Placeable(expr) => {
+                    let val = self.eval_expression(expr);
+                    let rendered = self.format_value(&val);
+                    if isolate {
+                        out.push_str(FSI);
+                        out.push_str(&rendered);
+                        out.push_str(PDI);
+                    } else {
+                        out.push_str(&rendered);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn eval_expression(&mut self, expr: &Expression) -> FluentValue {
+        match expr {
+            Expression::StringLiteral(s) => FluentValue::String(s.clone()),
+            Expression::NumberLiteral { raw, value } => FluentValue::Number {
+                value: *value,
+                raw: Some(raw.clone()),
+                formatted: None,
+                rule_type: PluralRuleType::Cardinal,
+            },
+            Expression::VariableRef(name) => {
+                if let Some(v) = self.lookup_var(name) {
+                    v.clone()
+                } else {
+                    self.diagnostics.push(Diagnostic::runtime(
+                        DiagnosticKind::MissingVariable,
+                        format!("missing variable '${}'", name),
+                    ));
+                    FluentValue::String(format!("{{${}}}", name))
+                }
+            }
+            Expression::MessageRef { id, attribute } => {
+                let stack_key = match attribute {
+                    Some(a) => format!("{}.{}", id, a),
+                    None => id.clone(),
+                };
+                if self.active_stack.contains(&stack_key) {
+                    self.diagnostics.push(Diagnostic::runtime(
+                        DiagnosticKind::CyclicReference,
+                        format!("cyclic message reference '{}'", stack_key),
+                    ));
+                    return FluentValue::String(format!("{{{}}}", stack_key));
+                }
+                let bundle = self.bundle;
+                let Some(msg) = bundle.messages.get(id) else {
+                    self.diagnostics.push(Diagnostic::runtime(
+                        DiagnosticKind::MissingMessage,
+                        format!("missing referenced message '{}'", id),
+                    ));
+                    return FluentValue::String(format!("{{{}}}", stack_key));
+                };
+                let pat = match attribute {
+                    Some(a) => msg
+                        .attributes
+                        .iter()
+                        .find(|at| at.id == *a)
+                        .map(|at| &at.value),
+                    None => msg.value.as_ref(),
+                };
+                let Some(pattern) = pat else {
+                    self.diagnostics.push(Diagnostic::runtime(
+                        DiagnosticKind::MissingAttribute,
+                        format!("missing message value/attribute '{}'", stack_key),
+                    ));
+                    return FluentValue::String(format!("{{{}}}", stack_key));
+                };
+                self.active_stack.push(stack_key);
+                let rendered = self.eval_pattern(pattern);
+                self.active_stack.pop();
+                FluentValue::String(rendered)
+            }
+            Expression::TermRef {
+                id,
+                attribute,
+                arguments,
+            } => {
+                let stack_key = match attribute {
+                    Some(a) => format!("-{}.{}", id, a),
+                    None => format!("-{}", id),
+                };
+                if self.active_stack.contains(&stack_key) {
+                    self.diagnostics.push(Diagnostic::runtime(
+                        DiagnosticKind::CyclicReference,
+                        format!("cyclic term reference '{}'", stack_key),
+                    ));
+                    return FluentValue::String(format!("{{{}}}", stack_key));
+                }
+                let bundle = self.bundle;
+                let Some(term) = bundle.terms.get(id) else {
+                    self.diagnostics.push(Diagnostic::runtime(
+                        DiagnosticKind::MissingTerm,
+                        format!("missing term '-{}'", id),
+                    ));
+                    return FluentValue::String(format!("{{{}}}", stack_key));
+                };
+                let pat = match attribute {
+                    Some(a) => term
+                        .attributes
+                        .iter()
+                        .find(|at| at.id == *a)
+                        .map(|at| &at.value),
+                    None => Some(&term.value),
+                };
+                let Some(pattern) = pat else {
+                    self.diagnostics.push(Diagnostic::runtime(
+                        DiagnosticKind::MissingAttribute,
+                        format!("missing term attribute '{}'", stack_key),
+                    ));
+                    return FluentValue::String(format!("{{{}}}", stack_key));
+                };
+
+                // Parameterized terms bind named arguments to a temporary local scope
+                let prev_local = self.local_args.take();
+                if let Some(call_args) = arguments {
+                    let mut scoped = FluentArgs::new();
+                    for na in call_args.named.iter() {
+                        let v = self.eval_expression(&na.value);
+                        scoped.insert(na.name.clone(), v);
+                    }
+                    self.local_args = Some(scoped);
+                }
+                self.active_stack.push(stack_key);
+                let rendered = self.eval_pattern(pattern);
+                self.active_stack.pop();
+                self.local_args = prev_local;
+                FluentValue::String(rendered)
+            }
+            Expression::FunctionCall { name, arguments } => self.eval_function(name, arguments),
+            Expression::Select { selector, variants } => {
+                let sel_val = self.eval_expression(selector);
+                let chosen = self.select_variant(&sel_val, variants);
+                match chosen {
+                    Some(pat) => FluentValue::String(self.eval_pattern(pat)),
+                    None => FluentValue::String(String::new()),
+                }
+            }
+        }
+    }
+
+    fn select_variant<'b>(
+        &self,
+        selector: &FluentValue,
+        variants: &'b [crate::fluent::ast::Variant],
+    ) -> Option<&'b Pattern> {
+        // Pass 1: exact match (number value or string identifier)
+        for v in variants.iter() {
+            match (selector, &v.key) {
+                (FluentValue::Number { value, .. }, VariantKey::Number { value: kv, .. }) => {
+                    if (value - kv).abs() < 1e-9 {
+                        return Some(&v.value);
+                    }
+                }
+                (FluentValue::String(s), VariantKey::Identifier(k)) => {
+                    if s == k {
+                        return Some(&v.value);
+                    }
+                }
+                (FluentValue::String(s), VariantKey::Number { raw, .. }) => {
+                    if s == raw {
+                        return Some(&v.value);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Pass 2: CLDR plural category match for numeric selectors
+        if let FluentValue::Number {
+            value,
+            raw,
+            rule_type,
+            ..
+        } = selector
+        {
+            let rules = PluralRules::new(&self.bundle.locale, *rule_type);
+            let operands = match raw {
+                Some(r) => PluralOperands::from_decimal_str(r),
+                None => PluralOperands::from_float(*value),
+            };
+            let cat = rules.select(operands);
+            for v in variants.iter() {
+                if let VariantKey::Identifier(k) = &v.key {
+                    if PluralCategory::parse(k) == Some(cat) {
+                        return Some(&v.value);
+                    }
+                }
+            }
+        }
+
+        // Pass 3: default variant (`*[...]`), or first variant as safety net
+        for v in variants.iter() {
+            if v.default {
+                return Some(&v.value);
+            }
+        }
+        variants.first().map(|v| &v.value)
+    }
+
+    fn eval_function(&mut self, name: &str, args: &CallArguments) -> FluentValue {
+        let mut pos_vals: Vec<FluentValue> = Vec::with_capacity(args.positional.len());
+        for p in args.positional.iter() {
+            pos_vals.push(self.eval_expression(p));
+        }
+        let mut named_vals: Vec<(String, FluentValue)> = Vec::with_capacity(args.named.len());
+        for na in args.named.iter() {
+            named_vals.push((na.name.clone(), self.eval_expression(&na.value)));
+        }
+
+        // Check user-registered custom functions first so apps can override or extend built-ins
+        if let Some(func) = self.bundle.functions.get(name) {
+            return func(&pos_vals, &named_vals, &self.bundle.locale);
+        }
+
+        match name {
+            "NUMBER" => self.builtin_number(&pos_vals, &named_vals),
+            "CURRENCY" => self.builtin_currency(&pos_vals, &named_vals),
+            "DATETIME" => self.builtin_datetime(&pos_vals, &named_vals),
+            "RELTIME" => self.builtin_reltime(&pos_vals, &named_vals),
+            "LIST" => self.builtin_list(&pos_vals, &named_vals),
+            "UNIT" => self.builtin_unit(&pos_vals, &named_vals),
+            _ => {
+                self.diagnostics.push(Diagnostic::runtime(
+                    DiagnosticKind::UnknownFunction,
+                    format!("unknown Fluent function '{}'", name),
+                ));
+                FluentValue::String(format!("{}()", name))
+            }
+        }
+    }
+
+    fn builtin_number(
+        &mut self,
+        pos: &[FluentValue],
+        named: &[(String, FluentValue)],
+    ) -> FluentValue {
+        let Some(val) = pos.first().and_then(FluentValue::as_f64) else {
+            self.diagnostics.push(Diagnostic::runtime(
+                DiagnosticKind::InvalidArgument,
+                "NUMBER() requires a numeric first argument",
+            ));
+            return FluentValue::String("NaN".to_string());
+        };
+
+        let mut opts = NumberFormatOptions::default();
+        let mut rule_type = PluralRuleType::Cardinal;
+
+        for (k, v) in named.iter() {
+            match k.as_str() {
+                "style" => match v.as_str() {
+                    Some("percent") => opts.style = NumberStyle::Percent,
+                    Some("currency") => opts.style = NumberStyle::Currency("USD".to_string()),
+                    Some("compact") => opts.style = NumberStyle::Compact(CompactDisplay::Short),
+                    Some("unit") => opts.style = NumberStyle::Unit(String::new()),
+                    _ => opts.style = NumberStyle::Decimal,
+                },
+                "currency" => {
+                    if let Some(code) = v.as_str() {
+                        opts.style = NumberStyle::Currency(code.to_ascii_uppercase());
+                    }
+                }
+                "currencyDisplay" => match v.as_str() {
+                    Some("narrowSymbol") => opts.currency_display = CurrencyDisplay::NarrowSymbol,
+                    Some("code") => opts.currency_display = CurrencyDisplay::Code,
+                    Some("name") => opts.currency_display = CurrencyDisplay::Name,
+                    _ => opts.currency_display = CurrencyDisplay::Symbol,
+                },
+                "currencySign" => {
+                    if v.as_str() == Some("accounting") {
+                        opts.currency_sign = CurrencySign::Accounting;
+                    }
+                }
+                "compactDisplay" => {
+                    let disp = if v.as_str() == Some("long") {
+                        CompactDisplay::Long
+                    } else {
+                        CompactDisplay::Short
+                    };
+                    opts.style = NumberStyle::Compact(disp);
+                }
+                "unit" => {
+                    if let Some(u) = v.as_str() {
+                        opts.style = NumberStyle::Unit(u.to_string());
+                    }
+                }
+                "minimumFractionDigits" => {
+                    if let Some(n) = v.as_f64() {
+                        opts.min_fraction_digits = Some(n.max(0.0) as usize);
+                    }
+                }
+                "maximumFractionDigits" => {
+                    if let Some(n) = v.as_f64() {
+                        opts.max_fraction_digits = Some(n.max(0.0) as usize);
+                    }
+                }
+                "minimumIntegerDigits" => {
+                    if let Some(n) = v.as_f64() {
+                        opts.min_integer_digits = (n.max(1.0)) as usize;
+                    }
+                }
+                "useGrouping" => {
+                    if v.as_str() == Some("false") {
+                        opts.use_grouping = false;
+                    }
+                }
+                "type" => {
+                    if v.as_str() == Some("ordinal") {
+                        rule_type = PluralRuleType::Ordinal;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let fmt = NumberFormatter::with_provider(
+            &self.bundle.locale,
+            opts.clone(),
+            &*self.bundle.data_provider,
+        );
+        let formatted = fmt.format_with_provider(val, &*self.bundle.data_provider);
+
+        // Preserve visible fractional digits in `raw` so `{ NUMBER($n, minimumFractionDigits: 1) ->
+        // ... }` evaluates CLDR plural operands (`v`) accurately.
+        let raw_decimal = match opts.min_fraction_digits {
+            Some(min_f) if min_f > 0 => Some(format!("{:.*}", min_f, val)),
+            _ => None,
+        };
+
+        FluentValue::Number {
+            value: val,
+            raw: raw_decimal,
+            formatted: Some(formatted),
+            rule_type,
+        }
+    }
+
+    fn builtin_currency(
+        &mut self,
+        pos: &[FluentValue],
+        named: &[(String, FluentValue)],
+    ) -> FluentValue {
+        let Some(val) = pos.first().and_then(FluentValue::as_f64) else {
+            return FluentValue::String("NaN".to_string());
+        };
+        let mut code = pos
+            .get(1)
+            .and_then(FluentValue::as_str)
+            .unwrap_or("USD")
+            .to_ascii_uppercase();
+        let mut opts = NumberFormatOptions::currency(&code);
+        for (k, v) in named.iter() {
+            match k.as_str() {
+                "currency" => {
+                    if let Some(c) = v.as_str() {
+                        code = c.to_ascii_uppercase();
+                        opts.style = NumberStyle::Currency(code.clone());
+                    }
+                }
+                "display" => match v.as_str() {
+                    Some("code") => opts.currency_display = CurrencyDisplay::Code,
+                    Some("name") => opts.currency_display = CurrencyDisplay::Name,
+                    Some("narrowSymbol") => opts.currency_display = CurrencyDisplay::NarrowSymbol,
+                    _ => opts.currency_display = CurrencyDisplay::Symbol,
+                },
+                "sign" => {
+                    if v.as_str() == Some("accounting") {
+                        opts.currency_sign = CurrencySign::Accounting;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let fmt =
+            NumberFormatter::with_provider(&self.bundle.locale, opts, &*self.bundle.data_provider);
+        FluentValue::String(fmt.format_with_provider(val, &*self.bundle.data_provider))
+    }
+
+    fn builtin_datetime(
+        &mut self,
+        pos: &[FluentValue],
+        named: &[(String, FluentValue)],
+    ) -> FluentValue {
+        let Some(FluentValue::DateTime(parts)) = pos.first() else {
+            self.diagnostics.push(Diagnostic::runtime(
+                DiagnosticKind::InvalidArgument,
+                "DATETIME() requires a DateTimeParts first argument",
+            ));
+            return FluentValue::String(String::new());
+        };
+        let mut opts = DateTimeFormatOptions {
+            date_style: None,
+            time_style: None,
+            hour12: None,
+            numbering_system: None,
+        };
+        for (k, v) in named.iter() {
+            match k.as_str() {
+                "dateStyle" => {
+                    opts.date_style = match v.as_str() {
+                        Some("full") => Some(DateStyle::Full),
+                        Some("long") => Some(DateStyle::Long),
+                        Some("medium") => Some(DateStyle::Medium),
+                        Some("short") => Some(DateStyle::Short),
+                        _ => None,
+                    };
+                }
+                "timeStyle" => {
+                    opts.time_style = match v.as_str() {
+                        Some("full") => Some(TimeStyle::Full),
+                        Some("long") => Some(TimeStyle::Long),
+                        Some("medium") => Some(TimeStyle::Medium),
+                        Some("short") => Some(TimeStyle::Short),
+                        _ => None,
+                    };
+                }
+                "hour12" => match v.as_str() {
+                    Some("true") => opts.hour12 = Some(true),
+                    Some("false") => opts.hour12 = Some(false),
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        if opts.date_style.is_none() && opts.time_style.is_none() {
+            opts.date_style = Some(DateStyle::Medium);
+        }
+        let fmt = DateTimeFormatter::with_provider(
+            &self.bundle.locale,
+            opts,
+            &*self.bundle.data_provider,
+        );
+        FluentValue::String(fmt.format(parts))
+    }
+
+    fn builtin_reltime(
+        &mut self,
+        pos: &[FluentValue],
+        named: &[(String, FluentValue)],
+    ) -> FluentValue {
+        let Some(val) = pos.first().and_then(FluentValue::as_f64) else {
+            return FluentValue::String(String::new());
+        };
+        let mut unit = RelativeUnit::Second;
+        let mut numeric = RelativeTimeNumeric::Auto;
+        for (k, v) in named.iter() {
+            match k.as_str() {
+                "unit" => {
+                    unit = match v.as_str() {
+                        Some("minute") => RelativeUnit::Minute,
+                        Some("hour") => RelativeUnit::Hour,
+                        Some("day") => RelativeUnit::Day,
+                        Some("week") => RelativeUnit::Week,
+                        Some("month") => RelativeUnit::Month,
+                        Some("year") => RelativeUnit::Year,
+                        _ => RelativeUnit::Second,
+                    };
+                }
+                "numeric" => {
+                    if v.as_str() == Some("always") {
+                        numeric = RelativeTimeNumeric::Always;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let fmt = RelativeTimeFormatter::new(&self.bundle.locale, numeric);
+        FluentValue::String(fmt.format_with_provider(
+            val.round() as i64,
+            unit,
+            &*self.bundle.data_provider,
+        ))
+    }
+
+    fn builtin_list(&self, pos: &[FluentValue], named: &[(String, FluentValue)]) -> FluentValue {
+        let items: Vec<String> = match pos.first() {
+            Some(FluentValue::List(l)) => l.clone(),
+            Some(FluentValue::String(s)) => vec![s.clone()],
+            _ => Vec::new(),
+        };
+        let mut list_type = ListType::Conjunction;
+        for (k, v) in named.iter() {
+            if k == "type" {
+                list_type = match v.as_str() {
+                    Some("disjunction") => ListType::Disjunction,
+                    Some("unit") => ListType::Unit,
+                    _ => ListType::Conjunction,
+                };
+            }
+        }
+        let fmt = ListFormatter::with_provider(
+            &self.bundle.locale,
+            list_type,
+            &*self.bundle.data_provider,
+        );
+        FluentValue::String(fmt.format(&items))
+    }
+
+    fn builtin_unit(&self, pos: &[FluentValue], named: &[(String, FluentValue)]) -> FluentValue {
+        let Some(val) = pos.first().and_then(FluentValue::as_f64) else {
+            return FluentValue::String(String::new());
+        };
+        let mut unit_name = pos
+            .get(1)
+            .and_then(FluentValue::as_str)
+            .unwrap_or("")
+            .to_string();
+        for (k, v) in named.iter() {
+            if k == "unit" {
+                if let Some(u) = v.as_str() {
+                    unit_name = u.to_string();
+                }
+            }
+        }
+        let fmt = NumberFormatter::with_provider(
+            &self.bundle.locale,
+            NumberFormatOptions::unit(&unit_name),
+            &*self.bundle.data_provider,
+        );
+        FluentValue::String(fmt.format_with_provider(val, &*self.bundle.data_provider))
+    }
+
+    fn format_value(&self, val: &FluentValue) -> String {
+        match val {
+            FluentValue::String(s) => s.clone(),
+            FluentValue::Number {
+                value, formatted, ..
+            } => {
+                if let Some(f) = formatted {
+                    return f.clone();
+                }
+                let nf = NumberFormatter::with_provider(
+                    &self.bundle.locale,
+                    NumberFormatOptions::default(),
+                    &*self.bundle.data_provider,
+                );
+                nf.format_with_provider(*value, &*self.bundle.data_provider)
+            }
+            FluentValue::DateTime(parts) => {
+                let df = DateTimeFormatter::with_provider(
+                    &self.bundle.locale,
+                    DateTimeFormatOptions::default(),
+                    &*self.bundle.data_provider,
+                );
+                df.format(parts)
+            }
+            FluentValue::List(items) => {
+                let lf = ListFormatter::with_provider(
+                    &self.bundle.locale,
+                    ListType::Conjunction,
+                    &*self.bundle.data_provider,
+                );
+                lf.format(items)
+            }
+        }
+    }
+}

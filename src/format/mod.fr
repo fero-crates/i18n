@@ -1,0 +1,97 @@
+//! Locale-aware formatters and collation modeled after ECMA-402 (`Intl`) and ICU4X.
+
+mod collator;
+mod datetime;
+mod display_names;
+mod list;
+mod number;
+
+pub use collator::{CollationSensitivity, Collator, CollatorOptions};
+pub use datetime::{
+    DateStyle, DateTimeFormatOptions, DateTimeFormatter, DateTimeParts, RelativeTimeFormatter,
+    RelativeTimeNumeric, TimeStyle,
+};
+pub use display_names::{DisplayNameKind, DisplayNames};
+pub use list::ListFormatter;
+pub use number::{
+    CompactDisplay, CurrencyDisplay, CurrencySign, NumberFormatOptions, NumberFormatter,
+    NumberStyle, SignDisplay,
+};
+
+/// Unicode CLDR decimal numbering system used to render ASCII digits `'0'..='9'`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum NumberingSystem {
+    /// Western Arabic / Latin digits (`0123456789`).
+    Latn,
+    /// Eastern Arabic-Indic digits (`٠١٢٣٤٥٦٧٨٩`).
+    Arab,
+    /// Extended Arabic-Indic / Persian digits (`۰۱۲۳۴۵۶۷۸۹`).
+    ArabExt,
+    /// Devanagari digits (`०१२३४५६७८९`).
+    Deva,
+    /// Bengali digits (`০১২৩৪৫৬৭৮৯`).
+    Beng,
+    /// Thai digits (`๐๑๒๓๔๕๖๗๘๙`).
+    Thai,
+    /// Chinese positional decimal digits (`〇一二三四五六七八九`).
+    Hanidec,
+}
+
+impl NumberingSystem {
+    /// Parses a BCP 47 `-u-nu-` numbering system identifier.
+    pub fn parse(code: &str) -> Option<NumberingSystem> {
+        match code.to_ascii_lowercase().as_str() {
+            "latn" => Some(NumberingSystem::Latn),
+            "arab" => Some(NumberingSystem::Arab),
+            "arabext" => Some(NumberingSystem::ArabExt),
+            "deva" => Some(NumberingSystem::Deva),
+            "beng" => Some(NumberingSystem::Beng),
+            "thai" => Some(NumberingSystem::Thai),
+            "hanidec" => Some(NumberingSystem::Hanidec),
+            _ => None,
+        }
+    }
+
+    /// Transliterates ASCII digits `'0'..='9'` in `input` into this numbering system.
+    pub fn transliterate(self, input: &str) -> String {
+        if self == NumberingSystem::Latn {
+            return input.to_string();
+        }
+        let digits: [char; 10] = match self {
+            NumberingSystem::Latn => ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9'],
+            NumberingSystem::Arab => ['٠', '١', '٢', '٣', '٤', '٥', '٦', '٧', '٨', '٩'],
+            NumberingSystem::ArabExt => ['۰', '۱', '۲', '۳', '۴', '۵', '۶', '۷', '۸', '۹'],
+            NumberingSystem::Deva => ['०', '१', '२', '३', '४', '५', '६', '७', '८', '९'],
+            NumberingSystem::Beng => ['০', '১', '২', '৩', '৪', '৫', '৬', '৭', '৮', '৯'],
+            NumberingSystem::Thai => ['๐', '๑', '๒', '๓', '๔', '๕', '๖', '๗', '๘', '๙'],
+            NumberingSystem::Hanidec => {
+                ['〇', '一', '二', '三', '四', '五', '六', '七', '八', '九']
+            }
+        };
+        let mut out = String::with_capacity(input.len() * 2);
+        for ch in input.chars() {
+            if ch.is_ascii_digit() {
+                let d = (ch as u8 - b'0') as usize;
+                out.push(digits[d]);
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    }
+}
+
+/// Rounding strategy used by [`NumberFormatter`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum RoundingMode {
+    /// Ties round away from zero (standard commercial rounding).
+    HalfExpand,
+    /// Ties round toward the nearest even digit (banker's rounding).
+    HalfEven,
+    /// Round toward negative infinity.
+    Floor,
+    /// Round toward positive infinity.
+    Ceil,
+    /// Truncate toward zero.
+    Trunc,
+}

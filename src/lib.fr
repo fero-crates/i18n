@@ -1,0 +1,122 @@
+//! Full-featured internationalization (i18n) library for Fero — combining an ICU4X-style CLDR
+//! formatting engine with a Mozilla Fluent (`.ftl`) message engine, BCP 47 locale negotiation,
+//! translation auditing, and pseudo-localization.
+//!
+//! # Core Capabilities
+//! - **BCP 47 [`Locale`] & [`LocaleNegotiator`]**: Canonical parsing, Unicode `-u-` extensions, UTS
+//!   #35 likely subtags (`zh-TW` → `zh-Hant-TW`), writing direction (`Ltr` / `Rtl`), HTTP
+//!   `Accept-Language` negotiation, and CLDR fallback chains.
+//! - **CLDR [`PluralRules`]**: Exact UTS #35 operands (`n, i, v, w, f, t, e`) for cardinal,
+//!   ordinal, and range plural rules across global language families (English, Chinese, French,
+//!   Russian, Polish, Arabic, Hebrew, etc.).
+//! - **Locale-Aware Formatters**: [`NumberFormatter`] (decimal, percent, currency, compact, unit,
+//!   Indian 3+2 grouping, numbering systems), [`DateTimeFormatter`], [`RelativeTimeFormatter`],
+//!   [`ListFormatter`], [`DisplayNames`], and [`Collator`].
+//! - **Mozilla Fluent (`.ftl`) Engine**: Multi-dimensional select expressions, reusable terms with
+//!   grammatical attributes (`-brand.gender`), UI message attributes (`.tooltip`), built-in and
+//!   custom functions, BiDi isolation, and graceful error recovery.
+//! - **Hybrid Resource Loading & Binary `.ftlb` Compilation**: Compile-in text resources via
+//!   [`Catalog::add_ftl`], encode or decode pre-compiled `.ftlb` binary ASTs via
+//!   [`FluentResource::to_bytes`] / [`FluentResource::from_bytes`] ([`Catalog::add_binary`] /
+//!   [`Catalog::load_binary_file`] / [`Catalog::export_binary`]), load or hot-reload external
+//!   directories via [`Catalog::load_dir`] / [`Catalog::reload_dir`], or layer external mod/patch
+//!   overrides on top of embedded defaults.
+//! - **Engineering Quality Tools**: [`Catalog::audit`] for CI translation linting and
+//!   [`PseudoConfig`] pseudo-localization for catching hardcoded strings and UI truncation early.
+//!
+//! # Quick Start
+//! ```fero
+//! use i18n::prelude::*;
+//!
+//! let mut i18n = Catalog::new(Locale::en_us());
+//! i18n.add_ftl(
+//!     Locale::en_us(),
+//!     r#"
+//! -brand = Fero Studio
+//! welcome = Welcome to { -brand }, { $user }!
+//!     .subtitle = Ready to build
+//! items = { $count ->
+//!     [0] No items
+//!     [one] 1 item
+//!    *[other] { $count } items
+//! }
+//! price = Total: { CURRENCY($amount, currency: "USD") }
+//! "#,
+//! );
+//! i18n.add_ftl(
+//!     Locale::zh_cn(),
+//!     r#"
+//! -brand = Fero 工作台
+//! welcome = 欢迎来到 { -brand }，{ $user }！
+//!     .subtitle = 准备就绪
+//! items = { $count ->
+//!     [0] 暂无项目
+//!    *[other] 共 { $count } 项
+//! }
+//! price = 合计：{ CURRENCY($amount, currency: "CNY") }
+//! "#,
+//! );
+//!
+//! // Negotiate from an HTTP Accept-Language header
+//! i18n.set_locale_from_accept_language("zh-CN, zh;q=0.9, en;q=0.8");
+//! assert_eq!(i18n.msg("welcome").arg("user", "林").format(), "欢迎来到 Fero 工作台，林！");
+//! assert_eq!(i18n.attr("welcome", "subtitle"), "准备就绪");
+//! assert_eq!(i18n.msg("items").arg("count", 3).format(), "共 3 项");
+//! assert_eq!(i18n.msg("price").arg("amount", 128.5).format(), "合计：¥128.50");
+//! assert!(i18n.audit(&Locale::en_us()).is_clean());
+//! ```
+//!
+//! # Feature Flags
+//! - `chrono`: Adds `From<chrono::NaiveDate>`, `From<chrono::NaiveDateTime>`, and
+//!   `From<chrono::DateTime<Tz>>` conversions for [`DateTimeParts`].
+//! - `serde`: Implements `Serialize` and `Deserialize` for [`Locale`].
+//! - `json`: Enables [`Catalog::add_json`] and `.json` file loading in [`Catalog::load_dir`].
+//! - `toml`: Enables [`Catalog::add_toml`] and `.toml` file loading in [`Catalog::load_dir`].
+
+#![deny(missing_docs)]
+
+mod audit;
+mod catalog;
+mod data;
+mod error;
+mod fluent;
+mod format;
+mod locale;
+mod plural;
+mod pseudo;
+
+pub use audit::{AuditIssue, AuditIssueKind, AuditReport};
+pub use catalog::{Catalog, MessageBuilder};
+pub use data::{
+    CompactRule, CurrencyMeta, CustomDataProvider, DateTimeSymbols, ListPatterns, ListType,
+    LocaleDataProvider, NumberSymbols, RelativeUnit, RelativeUnitPatterns, StaticDataProvider,
+};
+pub use error::{Diagnostic, DiagnosticKind, Error, Result};
+pub use fluent::{CustomFunction, FluentArgs, FluentBundle, FluentResource, FluentValue};
+pub use format::{
+    CollationSensitivity, Collator, CollatorOptions, CompactDisplay, CurrencyDisplay, CurrencySign,
+    DateStyle, DateTimeFormatOptions, DateTimeFormatter, DateTimeParts, DisplayNameKind,
+    DisplayNames, ListFormatter, NumberFormatOptions, NumberFormatter, NumberStyle,
+    NumberingSystem, RelativeTimeFormatter, RelativeTimeNumeric, RoundingMode, SignDisplay,
+    TimeStyle,
+};
+pub use locale::{Locale, LocaleNegotiator, TextDirection, parse_accept_language, system_locale};
+pub use plural::{PluralCategory, PluralOperands, PluralRuleType, PluralRules};
+pub use pseudo::{PseudoConfig, PseudoMode, pseudo_localize};
+
+/// Curated imports for everyday internationalization, Fluent messaging, and locale-aware
+/// formatting.
+pub mod prelude {
+    pub use crate::{
+        AuditIssue, AuditIssueKind, AuditReport, Catalog, CollationSensitivity, Collator,
+        CollatorOptions, CompactDisplay, CurrencyDisplay, CurrencySign, CustomDataProvider,
+        DateStyle, DateTimeFormatOptions, DateTimeFormatter, DateTimeParts, Diagnostic,
+        DiagnosticKind, DisplayNameKind, DisplayNames, Error, FluentArgs, FluentBundle,
+        FluentResource, FluentValue, ListFormatter, ListType, Locale, LocaleDataProvider,
+        LocaleNegotiator, MessageBuilder, NumberFormatOptions, NumberFormatter, NumberStyle,
+        NumberSymbols, NumberingSystem, PluralCategory, PluralOperands, PluralRuleType,
+        PluralRules, PseudoConfig, PseudoMode, RelativeTimeFormatter, RelativeTimeNumeric,
+        RelativeUnit, Result, RoundingMode, SignDisplay, StaticDataProvider, TextDirection,
+        TimeStyle, parse_accept_language, pseudo_localize, system_locale,
+    };
+}

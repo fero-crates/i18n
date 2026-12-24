@@ -1,0 +1,699 @@
+//! Resilient recursive-descent parser for Mozilla Fluent (`.ftl`) syntax.
+
+use crate::{
+    error::Diagnostic,
+    fluent::ast::{
+        Attribute, CallArguments, Entry, Expression, Message, NamedArgument, Pattern,
+        PatternElement, Term, Variant, VariantKey,
+    },
+};
+
+/// Parses a Fluent `.ftl` source string into entries plus any non-fatal parse diagnostics.
+pub(crate) fn parse_ftl(source: &str) -> (Vec<Entry>, Vec<Diagnostic>) {
+    let mut parser = Parser::new(source);
+    parser.parse_resource();
+    (parser.entries, parser.diagnostics)
+}
+
+struct Parser<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+    entries: Vec<Entry>,
+    diagnostics: Vec<Diagnostic>,
+}
+
+impl<'a> Parser<'a> {
+    fn new(src: &'a str) -> Parser<'a> {
+        Parser {
+            src,
+            bytes: src.as_bytes(),
+            pos: 0,
+            entries: Vec::new(),
+            diagnostics: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn eof(&self) -> bool {
+        self.pos >= self.bytes.len()
+    }
+
+    #[inline]
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    #[inline]
+    fn peek_at(&self, offset: usize) -> Option<u8> {
+        self.bytes.get(self.pos + offset).copied()
+    }
+
+    fn line_col(&self, byte_pos: usize) -> (usize, usize) {
+        let clamped = byte_pos.min(self.bytes.len());
+        let mut line = 1usize;
+        let mut col = 1usize;
+        for &b in self.bytes[..clamped].iter() {
+            if b == b'\n' {
+                line += 1;
+                col = 1;
+            } else {
+                col += 1;
+            }
+        }
+        (line, col)
+    }
+
+    fn error_here(&mut self, msg: impl Into<String>) {
+        let (l, c) = self.line_col(self.pos);
+        self.diagnostics.push(Diagnostic::parse(l, c, msg));
+    }
+
+    fn skip_inline_spaces(&mut self) {
+        while let Some(b) = self.peek() {
+            if b == b' ' || b == b'\t' {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn skip_blank_and_comments(&mut self) {
+        loop {
+            let start = self.pos;
+            while let Some(b) = self.peek() {
+                if b == b' ' || b == b'\t' || b == b'\r' || b == b'\n' {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+            if self.peek() == Some(b'#') {
+                self.skip_to_eol();
+                continue;
+            }
+            if self.pos == start {
+                break;
+            }
+        }
+    }
+
+    fn skip_to_eol(&mut self) {
+        while let Some(b) = self.peek() {
+            self.pos += 1;
+            if b == b'\n' {
+                break;
+            }
+        }
+    }
+
+    fn skip_to_next_entry(&mut self) {
+        self.skip_to_eol();
+        while !self.eof() {
+            let b = self.peek().unwrap();
+            if b == b'#' || b == b'-' || b.is_ascii_alphabetic() {
+                break;
+            }
+            self.skip_to_eol();
+        }
+    }
+
+    fn parse_resource(&mut self) {
+        // Skip optional UTF-8 BOM
+        if self.bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+            self.pos = 3;
+        }
+        loop {
+            self.skip_blank_and_comments();
+            if self.eof() {
+                break;
+            }
+            let start = self.pos;
+            match self.peek() {
+                Some(b'-') => {
+                    if let Some(term) = self.parse_term() {
+                        self.entries.push(Entry::Term(term));
+                    } else if self.pos == start {
+                        self.skip_to_next_entry();
+                    }
+                }
+                Some(b) if b.is_ascii_alphabetic() => {
+                    if let Some(msg) = self.parse_message() {
+                        self.entries.push(Entry::Message(msg));
+                    } else if self.pos == start {
+                        self.skip_to_next_entry();
+                    }
+                }
+                _ => {
+                    self.error_here("expected message or term identifier");
+                    self.skip_to_next_entry();
+                }
+            }
+        }
+    }
+
+    fn parse_identifier(&mut self) -> Option<String> {
+        let start = self.pos;
+        match self.peek() {
+            Some(b) if b.is_ascii_alphabetic() => {
+                self.pos += 1;
+            }
+            _ => return None,
+        }
+        while let Some(b) = self.peek() {
+            if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        Some(self.src[start..self.pos].to_string())
+    }
+
+    fn parse_message(&mut self) -> Option<Message> {
+        let id = self.parse_identifier()?;
+        self.skip_inline_spaces();
+        if self.peek() != Some(b'=') {
+            self.error_here(format!("expected '=' after message id '{}'", id));
+            self.skip_to_next_entry();
+            return None;
+        }
+        self.pos += 1;
+        let value = self.parse_pattern();
+        let attributes = self.parse_attributes();
+        if value.is_none() && attributes.is_empty() {
+            self.error_here(format!("message '{}' has neither value nor attributes", id));
+            return None;
+        }
+        Some(Message {
+            id,
+            value,
+            attributes,
+        })
+    }
+
+    fn parse_term(&mut self) -> Option<Term> {
+        if self.peek() != Some(b'-') {
+            return None;
+        }
+        self.pos += 1;
+        let Some(id) = self.parse_identifier() else {
+            self.error_here("expected term identifier after '-'");
+            self.skip_to_next_entry();
+            return None;
+        };
+        self.skip_inline_spaces();
+        if self.peek() != Some(b'=') {
+            self.error_here(format!("expected '=' after term '-{}'", id));
+            self.skip_to_next_entry();
+            return None;
+        }
+        self.pos += 1;
+        let Some(value) = self.parse_pattern() else {
+            self.error_here(format!("term '-{}' requires a value", id));
+            self.skip_to_next_entry();
+            return None;
+        };
+        let attributes = self.parse_attributes();
+        Some(Term {
+            id,
+            value,
+            attributes,
+        })
+    }
+
+    fn parse_attributes(&mut self) -> Vec<Attribute> {
+        let mut attrs = Vec::new();
+        loop {
+            let saved = self.pos;
+            // Skip blank lines and inspect indentation for `.attr = ...`
+            while matches!(self.peek(), Some(b'\r' | b'\n')) {
+                self.pos += 1;
+            }
+            let line_start = self.pos;
+            self.skip_inline_spaces();
+            if self.pos > line_start && self.peek() == Some(b'.') {
+                self.pos += 1;
+                if let Some(attr_id) = self.parse_identifier() {
+                    self.skip_inline_spaces();
+                    if self.peek() == Some(b'=') {
+                        self.pos += 1;
+                        if let Some(pat) = self.parse_pattern() {
+                            attrs.push(Attribute {
+                                id: attr_id,
+                                value: pat,
+                            });
+                            continue;
+                        } else {
+                            self.error_here(format!("attribute '.{}' missing value", attr_id));
+                            continue;
+                        }
+                    } else {
+                        self.error_here(format!("expected '=' after attribute '.{}'", attr_id));
+                        self.skip_to_eol();
+                        continue;
+                    }
+                }
+            }
+            self.pos = saved;
+            break;
+        }
+        attrs
+    }
+
+    /// Parses a single-line or multiline indented Fluent pattern with common-indent stripping.
+    fn parse_pattern(&mut self) -> Option<Pattern> {
+        self.skip_inline_spaces();
+        let mut lines: Vec<(usize, Vec<PatternElement>)> = Vec::new();
+
+        // Optional inline content on the same line as `=` or `[key]`
+        let inline_has_content = !self.eof() && !matches!(self.peek(), Some(b'\r' | b'\n'));
+        if inline_has_content {
+            let elems = self.parse_pattern_line();
+            if !elems.is_empty() {
+                lines.push((usize::MAX, elems));
+            }
+        }
+
+        // Parse indented continuation lines
+        loop {
+            let saved = self.pos;
+            // Consume a single line break (or blank lines before an indented continuation)
+            let mut blank_breaks = 0usize;
+            while matches!(self.peek(), Some(b'\r' | b'\n')) {
+                if self.peek() == Some(b'\r') {
+                    self.pos += 1;
+                    if self.peek() == Some(b'\n') {
+                        self.pos += 1;
+                    }
+                } else {
+                    self.pos += 1;
+                }
+                blank_breaks += 1;
+            }
+            if self.eof() {
+                self.pos = saved;
+                break;
+            }
+
+            let indent_start = self.pos;
+            while matches!(self.peek(), Some(b' ' | b'\t')) {
+                self.pos += 1;
+            }
+            let indent = self.pos - indent_start;
+
+            // Continuation lines MUST be indented and NOT start an attribute/variant/block-close
+            if indent == 0 || matches!(self.peek(), Some(b'.' | b'[' | b'*' | b'}' | b'\r' | b'\n'))
+            {
+                self.pos = saved;
+                break;
+            }
+
+            // Preserve intermediate blank lines as empty entries
+            for _ in 1..blank_breaks {
+                lines.push((usize::MAX, Vec::new()));
+            }
+            let elems = self.parse_pattern_line();
+            lines.push((indent, elems));
+        }
+
+        if lines.is_empty() {
+            return None;
+        }
+
+        // Compute common minimum indentation across continuation lines
+        let mut common_indent = usize::MAX;
+        for &(ind, ref elems) in lines.iter() {
+            if ind != usize::MAX && !elems.is_empty() && ind < common_indent {
+                common_indent = ind;
+            }
+        }
+        if common_indent == usize::MAX {
+            common_indent = 0;
+        }
+
+        // Flatten lines into a single Pattern, trimming trailing empty lines and adding '\n'
+        while lines.last().is_some_and(|(_, e)| e.is_empty()) {
+            lines.pop();
+        }
+        let mut out: Vec<PatternElement> = Vec::new();
+        for (li, (ind, elems)) in lines.into_iter().enumerate() {
+            if li > 0 {
+                push_text(&mut out, "\n");
+            }
+            if ind != usize::MAX && ind > common_indent && !elems.is_empty() {
+                let extra = " ".repeat(ind - common_indent);
+                push_text(&mut out, &extra);
+            }
+            for el in elems {
+                match el {
+                    PatternElement::Text(t) => push_text(&mut out, &t),
+                    PatternElement::Placeable(ex) => out.push(PatternElement::Placeable(ex)),
+                }
+            }
+        }
+
+        // Trim trailing whitespace on the last text segment if pattern ended with trailing spaces
+        if let Some(PatternElement::Text(last)) = out.last_mut() {
+            let trimmed = last.trim_end_matches([' ', '\t']);
+            if trimmed.len() != last.len() {
+                *last = trimmed.to_string();
+            }
+        }
+        out.retain(|el| !matches!(el, PatternElement::Text(s) if s.is_empty()));
+
+        if out.is_empty() {
+            None
+        } else {
+            Some(Pattern { elements: out })
+        }
+    }
+
+    fn parse_pattern_line(&mut self) -> Vec<PatternElement> {
+        let mut elems = Vec::new();
+        let mut text_start = self.pos;
+        while let Some(b) = self.peek() {
+            if b == b'\r' || b == b'\n' {
+                break;
+            }
+            if b == b'{' {
+                if self.pos > text_start {
+                    push_text(&mut elems, &self.src[text_start..self.pos]);
+                }
+                self.pos += 1;
+                if let Some(expr) = self.parse_placeable() {
+                    elems.push(PatternElement::Placeable(expr));
+                }
+                text_start = self.pos;
+                continue;
+            }
+            if b == b'}' {
+                // Unexpected closing brace inside text; stop line cleanly so enclosing select can
+                // close
+                break;
+            }
+            self.pos += 1;
+        }
+        if self.pos > text_start {
+            push_text(&mut elems, &self.src[text_start..self.pos]);
+        }
+        elems
+    }
+
+    fn skip_ws_and_newlines(&mut self) {
+        while let Some(b) = self.peek() {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn parse_placeable(&mut self) -> Option<Expression> {
+        self.skip_ws_and_newlines();
+        let expr = self.parse_inline_expression()?;
+        self.skip_ws_and_newlines();
+
+        // Check for select arrow `->`
+        let final_expr = if self.peek() == Some(b'-') && self.peek_at(1) == Some(b'>') {
+            self.pos += 2;
+            let variants = self.parse_variants();
+            Expression::Select {
+                selector: Box::new(expr),
+                variants,
+            }
+        } else {
+            expr
+        };
+
+        self.skip_ws_and_newlines();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+        } else {
+            self.error_here("expected '}' to close placeable");
+        }
+        Some(final_expr)
+    }
+
+    fn parse_inline_expression(&mut self) -> Option<Expression> {
+        self.skip_ws_and_newlines();
+        match self.peek()? {
+            b'"' => self.parse_string_literal(),
+            b'$' => {
+                self.pos += 1;
+                let id = self.parse_identifier()?;
+                Some(Expression::VariableRef(id))
+            }
+            b'-' => {
+                // Either a negative number (`-5`) or a term reference (`-brand`)
+                if self.peek_at(1).is_some_and(|c| c.is_ascii_digit()) {
+                    self.parse_number_literal()
+                } else {
+                    self.pos += 1;
+                    let id = self.parse_identifier()?;
+                    let attribute = self.parse_optional_attribute_accessor();
+                    let arguments = if self.peek() == Some(b'(') {
+                        Some(self.parse_call_arguments())
+                    } else {
+                        None
+                    };
+                    Some(Expression::TermRef {
+                        id,
+                        attribute,
+                        arguments,
+                    })
+                }
+            }
+            b if b.is_ascii_digit() => self.parse_number_literal(),
+            b if b.is_ascii_alphabetic() => {
+                let id = self.parse_identifier()?;
+                if self.peek() == Some(b'(') {
+                    let arguments = self.parse_call_arguments();
+                    Some(Expression::FunctionCall {
+                        name: id,
+                        arguments,
+                    })
+                } else {
+                    let attribute = self.parse_optional_attribute_accessor();
+                    Some(Expression::MessageRef { id, attribute })
+                }
+            }
+            b'{' => {
+                self.pos += 1;
+                self.parse_placeable()
+            }
+            _ => {
+                self.error_here("unexpected token inside placeable expression");
+                None
+            }
+        }
+    }
+
+    fn parse_optional_attribute_accessor(&mut self) -> Option<String> {
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            self.parse_identifier()
+        } else {
+            None
+        }
+    }
+
+    fn parse_string_literal(&mut self) -> Option<Expression> {
+        if self.peek() != Some(b'"') {
+            return None;
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        while !self.eof() {
+            let b = self.peek().unwrap();
+            if b == b'"' {
+                self.pos += 1;
+                return Some(Expression::StringLiteral(out));
+            }
+            if b == b'\\' {
+                self.pos += 1;
+                match self.peek() {
+                    Some(b'"') => {
+                        self.pos += 1;
+                        out.push('"');
+                    }
+                    Some(b'\\') => {
+                        self.pos += 1;
+                        out.push('\\');
+                    }
+                    Some(b'n') => {
+                        self.pos += 1;
+                        out.push('\n');
+                    }
+                    Some(b't') => {
+                        self.pos += 1;
+                        out.push('\t');
+                    }
+                    Some(b'u') => {
+                        self.pos += 1;
+                        if let Some(ch) = self.parse_hex_escape(4) {
+                            out.push(ch);
+                        }
+                    }
+                    Some(b'U') => {
+                        self.pos += 1;
+                        if let Some(ch) = self.parse_hex_escape(6) {
+                            out.push(ch);
+                        }
+                    }
+                    Some(other) => {
+                        self.pos += 1;
+                        out.push(other as char);
+                    }
+                    None => break,
+                }
+            } else {
+                let ch = self.src[self.pos..].chars().next()?;
+                self.pos += ch.len_utf8();
+                out.push(ch);
+            }
+        }
+        self.error_here("unterminated string literal");
+        Some(Expression::StringLiteral(out))
+    }
+
+    fn parse_hex_escape(&mut self, digits: usize) -> Option<char> {
+        if self.pos + digits > self.bytes.len() {
+            return None;
+        }
+        let hex = &self.src[self.pos..self.pos + digits];
+        self.pos += digits;
+        u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+    }
+
+    fn parse_number_literal(&mut self) -> Option<Expression> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+            self.pos += 1;
+        }
+        if self.peek() == Some(b'.') && self.peek_at(1).is_some_and(|b| b.is_ascii_digit()) {
+            self.pos += 1;
+            while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                self.pos += 1;
+            }
+        }
+        let raw = self.src[start..self.pos].to_string();
+        let value = raw.parse::<f64>().unwrap_or(0.0);
+        Some(Expression::NumberLiteral { raw, value })
+    }
+
+    fn parse_call_arguments(&mut self) -> CallArguments {
+        let mut args = CallArguments::default();
+        if self.peek() != Some(b'(') {
+            return args;
+        }
+        self.pos += 1;
+        loop {
+            self.skip_ws_and_newlines();
+            if self.eof() || self.peek() == Some(b')') {
+                if self.peek() == Some(b')') {
+                    self.pos += 1;
+                }
+                break;
+            }
+            // Look ahead for `name: value`
+            let saved = self.pos;
+            if let Some(ident) = self.parse_identifier() {
+                self.skip_ws_and_newlines();
+                if self.peek() == Some(b':') {
+                    self.pos += 1;
+                    self.skip_ws_and_newlines();
+                    if let Some(val) = self.parse_inline_expression() {
+                        args.named.push(NamedArgument {
+                            name: ident,
+                            value: val,
+                        });
+                    }
+                    self.skip_ws_and_newlines();
+                    if self.peek() == Some(b',') {
+                        self.pos += 1;
+                    }
+                    continue;
+                }
+            }
+            self.pos = saved;
+            if let Some(expr) = self.parse_inline_expression() {
+                args.positional.push(expr);
+            } else {
+                // Skip invalid token to avoid infinite loop
+                self.pos += 1;
+            }
+            self.skip_ws_and_newlines();
+            if self.peek() == Some(b',') {
+                self.pos += 1;
+            }
+        }
+        args
+    }
+
+    fn parse_variants(&mut self) -> Vec<Variant> {
+        let mut variants = Vec::new();
+        loop {
+            self.skip_ws_and_newlines();
+            if self.eof() || self.peek() == Some(b'}') {
+                break;
+            }
+            let mut is_default = false;
+            if self.peek() == Some(b'*') {
+                is_default = true;
+                self.pos += 1;
+            }
+            if self.peek() != Some(b'[') {
+                break;
+            }
+            self.pos += 1;
+            self.skip_inline_spaces();
+            let key = if self.peek().is_some_and(|b| b.is_ascii_digit() || b == b'-') {
+                let start = self.pos;
+                if self.peek() == Some(b'-') {
+                    self.pos += 1;
+                }
+                while self.peek().is_some_and(|b| b.is_ascii_digit() || b == b'.') {
+                    self.pos += 1;
+                }
+                let raw = self.src[start..self.pos].to_string();
+                let value = raw.parse::<f64>().unwrap_or(0.0);
+                VariantKey::Number { raw, value }
+            } else {
+                let id = self.parse_identifier().unwrap_or_default();
+                VariantKey::Identifier(id)
+            };
+            self.skip_inline_spaces();
+            if self.peek() == Some(b']') {
+                self.pos += 1;
+            } else {
+                self.error_here("expected ']' after variant key");
+            }
+            let value = self.parse_pattern().unwrap_or_else(|| Pattern {
+                elements: Vec::new(),
+            });
+            variants.push(Variant {
+                key,
+                value,
+                default: is_default,
+            });
+        }
+        variants
+    }
+}
+
+fn push_text(elems: &mut Vec<PatternElement>, s: &str) {
+    if s.is_empty() {
+        return;
+    }
+    if let Some(PatternElement::Text(prev)) = elems.last_mut() {
+        prev.push_str(s);
+    } else {
+        elems.push(PatternElement::Text(s.to_string()));
+    }
+}

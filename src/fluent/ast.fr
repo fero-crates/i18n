@@ -1,0 +1,265 @@
+//! Abstract syntax tree (AST) for Mozilla Fluent (`.ftl`) translation resources.
+
+use std::collections::BTreeSet;
+
+/// A top-level Fluent entry: either a [`Message`] or a [`Term`].
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Entry {
+    /// Localizable message addressable by applications.
+    Message(Message),
+    /// Reusable glossary term (`-term-id`) referenced from messages or other terms.
+    Term(Term),
+}
+
+/// A Fluent message (`id = pattern` with optional `.attribute = pattern` slots).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Message {
+    /// Message identifier (e.g. `"login-button"`).
+    pub(crate) id: String,
+    /// Primary message pattern, if present (attribute-only messages have `None`).
+    pub(crate) value: Option<Pattern>,
+    /// Named attributes (e.g. `.tooltip`, `.aria-label`).
+    pub(crate) attributes: Vec<Attribute>,
+}
+
+/// A Fluent term (`-id = pattern` with optional grammatical attributes such as `.gender`).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Term {
+    /// Term identifier without the leading `'-'` (e.g. `"brand-name"`).
+    pub(crate) id: String,
+    /// Primary term pattern.
+    pub(crate) value: Pattern,
+    /// Named term attributes (e.g. `.gender = masculine`).
+    pub(crate) attributes: Vec<Attribute>,
+}
+
+/// A named attribute belonging to a [`Message`] or [`Term`].
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Attribute {
+    /// Attribute name without the leading `'.'`.
+    pub(crate) id: String,
+    /// Attribute pattern.
+    pub(crate) value: Pattern,
+}
+
+/// Sequence of literal text chunks and `{ placeable }` expressions.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Pattern {
+    /// Ordered pattern elements.
+    pub(crate) elements: Vec<PatternElement>,
+}
+
+/// Single element inside a [`Pattern`].
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum PatternElement {
+    /// Verbatim text slice.
+    Text(String),
+    /// Evaluated expression inside `{ ... }`.
+    Placeable(Expression),
+}
+
+/// Fluent expression inside a placeable or select selector.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Expression {
+    /// Quoted string literal (e.g. `"EUR"`).
+    StringLiteral(String),
+    /// Numeric literal preserving its raw decimal text for exact CLDR plural operands.
+    NumberLiteral {
+        /// Exact source text (e.g. `"1.0"`).
+        raw: String,
+        /// Parsed numeric value.
+        value: f64,
+    },
+    /// External variable reference (`$count`, `$user`).
+    VariableRef(String),
+    /// Reference to another message or its attribute (`other-msg`, `other-msg.attr`).
+    MessageRef {
+        /// Referenced message identifier.
+        id: String,
+        /// Optional attribute name.
+        attribute: Option<String>,
+    },
+    /// Reference to a term or its attribute (`-brand`, `-brand.gender`, `-brand(case: "gen")`).
+    TermRef {
+        /// Referenced term identifier without leading `'-'`.
+        id: String,
+        /// Optional attribute name.
+        attribute: Option<String>,
+        /// Optional parameterized arguments for the term.
+        arguments: Option<CallArguments>,
+    },
+    /// Built-in or custom function call (`NUMBER($n, style: "currency", currency: "USD")`).
+    FunctionCall {
+        /// Uppercase function name.
+        name: String,
+        /// Positional and named arguments.
+        arguments: CallArguments,
+    },
+    /// Multi-branch selector (`$count -> [one] ... *[other] ...`).
+    Select {
+        /// Selector expression evaluated to choose a variant.
+        selector: Box<Expression>,
+        /// Candidate variants, one of which is marked `default = true`.
+        variants: Vec<Variant>,
+    },
+}
+
+/// Positional and named arguments passed to a function call or parameterized term.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct CallArguments {
+    /// Positional argument expressions.
+    pub(crate) positional: Vec<Expression>,
+    /// Named `key: value` arguments.
+    pub(crate) named: Vec<NamedArgument>,
+}
+
+/// A `name: value` argument inside [`CallArguments`].
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct NamedArgument {
+    /// Argument parameter name.
+    pub(crate) name: String,
+    /// Argument literal/expression value.
+    pub(crate) value: Expression,
+}
+
+/// Single branch inside a Fluent `Select` expression.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Variant {
+    /// Matching key (identifier or number).
+    pub(crate) key: VariantKey,
+    /// Pattern produced when this variant is selected.
+    pub(crate) value: Pattern,
+    /// Whether this variant is marked as the default (`*[...]`).
+    pub(crate) default: bool,
+}
+
+/// Key of a [`Variant`] branch.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum VariantKey {
+    /// Identifier key (e.g. `[one]`, `[few]`, `[male]`, `[other]`).
+    Identifier(String),
+    /// Exact numeric key (e.g. `[0]`, `[1]`, `[42]`).
+    Number {
+        /// Raw source text.
+        raw: String,
+        /// Parsed numeric value.
+        value: f64,
+    },
+}
+
+impl Pattern {
+    /// Collects all external `$variable` names referenced anywhere in this pattern.
+    pub(crate) fn collect_variables(&self, out: &mut BTreeSet<String>) {
+        for elem in self.elements.iter() {
+            if let PatternElement::Placeable(expr) = elem {
+                expr.collect_variables(out);
+            }
+        }
+    }
+
+    /// Collects all `(message_id, optional_attribute)` references in this pattern.
+    pub(crate) fn collect_message_refs(&self, out: &mut Vec<(String, Option<String>)>) {
+        for elem in self.elements.iter() {
+            if let PatternElement::Placeable(expr) = elem {
+                expr.collect_message_refs(out);
+            }
+        }
+    }
+
+    /// Collects all `(term_id, optional_attribute)` references in this pattern.
+    pub(crate) fn collect_term_refs(&self, out: &mut Vec<(String, Option<String>)>) {
+        for elem in self.elements.iter() {
+            if let PatternElement::Placeable(expr) = elem {
+                expr.collect_term_refs(out);
+            }
+        }
+    }
+}
+
+impl Expression {
+    /// Collects all `$variable` names referenced inside this expression.
+    pub(crate) fn collect_variables(&self, out: &mut BTreeSet<String>) {
+        match self {
+            Expression::VariableRef(name) => {
+                out.insert(name.clone());
+            }
+            Expression::FunctionCall { arguments, .. } => {
+                for p in arguments.positional.iter() {
+                    p.collect_variables(out);
+                }
+                for n in arguments.named.iter() {
+                    n.value.collect_variables(out);
+                }
+            }
+            Expression::TermRef {
+                arguments: Some(args),
+                ..
+            } => {
+                for p in args.positional.iter() {
+                    p.collect_variables(out);
+                }
+                for n in args.named.iter() {
+                    n.value.collect_variables(out);
+                }
+            }
+            Expression::Select { selector, variants } => {
+                selector.collect_variables(out);
+                for v in variants.iter() {
+                    v.value.collect_variables(out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Collects all message references inside this expression.
+    pub(crate) fn collect_message_refs(&self, out: &mut Vec<(String, Option<String>)>) {
+        match self {
+            Expression::MessageRef { id, attribute } => {
+                out.push((id.clone(), attribute.clone()));
+            }
+            Expression::FunctionCall { arguments, .. } => {
+                for p in arguments.positional.iter() {
+                    p.collect_message_refs(out);
+                }
+            }
+            Expression::Select { selector, variants } => {
+                selector.collect_message_refs(out);
+                for v in variants.iter() {
+                    v.value.collect_message_refs(out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Collects all term references inside this expression.
+    pub(crate) fn collect_term_refs(&self, out: &mut Vec<(String, Option<String>)>) {
+        match self {
+            Expression::TermRef {
+                id,
+                attribute,
+                arguments,
+            } => {
+                out.push((id.clone(), attribute.clone()));
+                if let Some(args) = arguments {
+                    for p in args.positional.iter() {
+                        p.collect_term_refs(out);
+                    }
+                }
+            }
+            Expression::FunctionCall { arguments, .. } => {
+                for p in arguments.positional.iter() {
+                    p.collect_term_refs(out);
+                }
+            }
+            Expression::Select { selector, variants } => {
+                selector.collect_term_refs(out);
+                for v in variants.iter() {
+                    v.value.collect_term_refs(out);
+                }
+            }
+            _ => {}
+        }
+    }
+}

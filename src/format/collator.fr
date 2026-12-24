@@ -1,0 +1,320 @@
+//! Locale-aware string comparison and sorting with configurable case/diacritic sensitivity and
+//! natural numeric collation (`"file2" < "file10"`).
+
+use std::cmp::Ordering;
+
+use crate::locale::Locale;
+
+/// Sensitivity level controlling which character differences affect ordering.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum CollationSensitivity {
+    /// Only base letters differ (`"a" == "A"`, `"a" == "á"`).
+    Base,
+    /// Base letters and diacritics differ; case is ignored (`"a" != "á"`, `"a" == "A"`).
+    Accent,
+    /// Base letters and case differ; diacritics are ignored (`"a" != "A"`, `"a" == "á"`).
+    Case,
+    /// Base letters, diacritics, and case all affect ordering (`"a" != "á"`, `"a" != "A"`).
+    Variant,
+}
+
+/// Configuration options for [`Collator`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct CollatorOptions {
+    /// Sensitivity level (defaults to [`CollationSensitivity::Variant`]).
+    pub sensitivity: CollationSensitivity,
+    /// Compare embedded decimal numbers numerically (`"item2" < "item10"`).
+    pub numeric: bool,
+    /// Ignore ASCII/Unicode punctuation characters during comparison.
+    pub ignore_punctuation: bool,
+    /// When `true`, uppercase sorts before lowercase on ties; otherwise lowercase sorts first.
+    pub upper_first: bool,
+}
+
+impl Default for CollatorOptions {
+    fn default() -> CollatorOptions {
+        CollatorOptions {
+            sensitivity: CollationSensitivity::Variant,
+            numeric: false,
+            ignore_punctuation: false,
+            upper_first: false,
+        }
+    }
+}
+
+impl CollatorOptions {
+    /// Sets [`CollationSensitivity`].
+    pub fn sensitivity(mut self, sensitivity: CollationSensitivity) -> CollatorOptions {
+        self.sensitivity = sensitivity;
+        self
+    }
+
+    /// Enables or disables natural numeric sorting (`"item2" < "item10"`).
+    pub fn numeric(mut self, enabled: bool) -> CollatorOptions {
+        self.numeric = enabled;
+        self
+    }
+
+    /// Enables or disables ignoring punctuation characters.
+    pub fn ignore_punctuation(mut self, enabled: bool) -> CollatorOptions {
+        self.ignore_punctuation = enabled;
+        self
+    }
+}
+
+/// Locale-aware string comparator and sorter.
+///
+/// # Examples
+/// ```fero
+/// use i18n::{CollationSensitivity, Collator, CollatorOptions, Locale};
+///
+/// let col = Collator::with_options(
+///     &Locale::en_us(),
+///     CollatorOptions::default()
+///         .sensitivity(CollationSensitivity::Base)
+///         .numeric(true),
+/// );
+/// let mut items = vec!["file10", "file2", "File1"];
+/// col.sort_str_slice(&mut items);
+/// assert_eq!(items, vec!["File1", "file2", "file10"]);
+/// ```
+#[derive(Clone, Debug)]
+pub struct Collator {
+    locale: Locale,
+    options: CollatorOptions,
+}
+
+impl Collator {
+    /// Creates a [`Collator`] with default options for `locale`.
+    pub fn new(locale: &Locale) -> Collator {
+        let mut opts = CollatorOptions::default();
+        if locale.unicode_extension("kn") == Some("true") {
+            opts.numeric = true;
+        }
+        if locale.unicode_extension("kf") == Some("upper") {
+            opts.upper_first = true;
+        }
+        Collator {
+            locale: locale.clone(),
+            options: opts,
+        }
+    }
+
+    /// Creates a [`Collator`] with explicit [`CollatorOptions`].
+    pub fn with_options(locale: &Locale, options: CollatorOptions) -> Collator {
+        Collator {
+            locale: locale.clone(),
+            options,
+        }
+    }
+
+    /// Compares `a` and `b` according to the collator's locale and options.
+    pub fn compare(&self, a: &str, b: &str) -> Ordering {
+        let lang = self.locale.language();
+        let a_chars = self.filter_chars(a);
+        let b_chars = self.filter_chars(b);
+
+        // Primary pass: base letters (and numeric segments if enabled)
+        let primary = self.compare_primary(&a_chars, &b_chars, lang);
+        if primary != Ordering::Equal {
+            return primary;
+        }
+
+        // Secondary pass: diacritics
+        if matches!(
+            self.options.sensitivity,
+            CollationSensitivity::Accent | CollationSensitivity::Variant
+        ) {
+            let sec = compare_accents(&a_chars, &b_chars);
+            if sec != Ordering::Equal {
+                return sec;
+            }
+        }
+
+        // Tertiary pass: case
+        if matches!(
+            self.options.sensitivity,
+            CollationSensitivity::Case | CollationSensitivity::Variant
+        ) {
+            let tert = compare_case(&a_chars, &b_chars, self.options.upper_first);
+            if tert != Ordering::Equal {
+                return tert;
+            }
+        }
+
+        Ordering::Equal
+    }
+
+    /// Sorts a mutable slice of `String`s in place.
+    pub fn sort(&self, items: &mut [String]) {
+        items.sort_by(|a, b| self.compare(a, b));
+    }
+
+    /// Sorts a mutable slice of `&str` in place.
+    pub fn sort_str_slice(&self, items: &mut [&str]) {
+        items.sort_by(|a, b| self.compare(a, b));
+    }
+
+    fn filter_chars(&self, s: &str) -> Vec<char> {
+        if self.options.ignore_punctuation {
+            s.chars()
+                .filter(|c| {
+                    !c.is_ascii_punctuation() && !matches!(c, '—' | '–' | '…' | '，' | '。' | '、')
+                })
+                .collect()
+        } else {
+            s.chars().collect()
+        }
+    }
+
+    fn compare_primary(&self, a: &[char], b: &[char], lang: &str) -> Ordering {
+        let mut ia = 0usize;
+        let mut ib = 0usize;
+        while ia < a.len() && ib < b.len() {
+            if self.options.numeric && a[ia].is_ascii_digit() && b[ib].is_ascii_digit() {
+                let sa = ia;
+                while ia < a.len() && a[ia].is_ascii_digit() {
+                    ia += 1;
+                }
+                let sb = ib;
+                while ib < b.len() && b[ib].is_ascii_digit() {
+                    ib += 1;
+                }
+                let ord = compare_numeric_runs(&a[sa..ia], &b[sb..ib]);
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+                continue;
+            }
+            let wa = primary_weight(a[ia], lang);
+            let wb = primary_weight(b[ib], lang);
+            let ord = wa.cmp(&wb);
+            if ord != Ordering::Equal {
+                return ord;
+            }
+            ia += 1;
+            ib += 1;
+        }
+        a.len().saturating_sub(ia).cmp(&b.len().saturating_sub(ib))
+    }
+}
+
+fn compare_numeric_runs(a: &[char], b: &[char]) -> Ordering {
+    let mut za = 0usize;
+    while za < a.len() && a[za] == '0' {
+        za += 1;
+    }
+    let mut zb = 0usize;
+    while zb < b.len() && b[zb] == '0' {
+        zb += 1;
+    }
+    let sig_a = &a[za..];
+    let sig_b = &b[zb..];
+    sig_a.len().cmp(&sig_b.len()).then_with(|| sig_a.cmp(sig_b))
+}
+
+fn compare_accents(a: &[char], b: &[char]) -> Ordering {
+    for (&ca, &cb) in a.iter().zip(b.iter()) {
+        let wa = accent_weight(ca);
+        let wb = accent_weight(cb);
+        let ord = wa.cmp(&wb);
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    Ordering::Equal
+}
+
+fn compare_case(a: &[char], b: &[char], upper_first: bool) -> Ordering {
+    for (&ca, &cb) in a.iter().zip(b.iter()) {
+        let ua = ca.is_uppercase();
+        let ub = cb.is_uppercase();
+        if ua != ub {
+            return if upper_first {
+                if ua {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
+                }
+            } else if ua {
+                Ordering::Greater
+            } else {
+                Ordering::Less
+            };
+        }
+    }
+    Ordering::Equal
+}
+
+fn fold_base_char(ch: char) -> char {
+    match ch {
+        'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' | 'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'Ā' | 'ā' => {
+            'a'
+        }
+        'Ç' | 'ç' | 'Ć' | 'ć' | 'Č' | 'č' => 'c',
+        'Ď' | 'ď' | 'Đ' | 'đ' => 'd',
+        'È' | 'É' | 'Ê' | 'Ë' | 'è' | 'é' | 'ê' | 'ë' | 'Ē' | 'ē' | 'Ě' | 'ě' => 'e',
+        'Ğ' | 'ğ' => 'g',
+        'Ì' | 'Í' | 'Î' | 'Ï' | 'ì' | 'í' | 'î' | 'ï' | 'Ī' | 'ī' | 'İ' | 'ı' => 'i',
+        'Ł' | 'ł' => 'l',
+        'Ñ' | 'ñ' | 'Ń' | 'ń' | 'Ň' | 'ň' => 'n',
+        'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' | 'Ø' | 'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'Ō' | 'ō' => {
+            'o'
+        }
+        'Ř' | 'ř' => 'r',
+        'Ś' | 'ś' | 'Š' | 'š' | 'Ş' | 'ş' | 'ß' => 's',
+        'Ť' | 'ť' => 't',
+        'Ù' | 'Ú' | 'Û' | 'Ü' | 'ù' | 'ú' | 'û' | 'ü' | 'Ū' | 'ū' | 'Ů' | 'ů' => 'u',
+        'Ý' | 'ý' | 'ÿ' => 'y',
+        'Ź' | 'ź' | 'Ż' | 'ż' | 'Ž' | 'ž' => 'z',
+        other => other.to_lowercase().next().unwrap_or(other),
+    }
+}
+
+/// Primary collation weight supporting locale-tailored Latin ordering (e.g. Swedish `å, ä, ö`
+/// after `z`, Spanish `ñ` after `n`).
+fn primary_weight(ch: char, lang: &str) -> u32 {
+    if lang == "sv" || lang == "fi" {
+        match ch {
+            'Å' | 'å' => return ('z' as u32) * 10 + 1,
+            'Ä' | 'ä' => return ('z' as u32) * 10 + 2,
+            'Ö' | 'ö' => return ('z' as u32) * 10 + 3,
+            _ => {}
+        }
+    }
+    if lang == "es" && matches!(ch, 'Ñ' | 'ñ') {
+        return ('n' as u32) * 10 + 5;
+    }
+    (fold_base_char(ch) as u32) * 10
+}
+
+fn accent_weight(ch: char) -> u32 {
+    let base = fold_base_char(ch);
+    let low = ch.to_lowercase().next().unwrap_or(ch);
+    if low == base { 0 } else { low as u32 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numeric_and_accent_collation() {
+        let col = Collator::with_options(
+            &Locale::en_us(),
+            CollatorOptions::default()
+                .sensitivity(CollationSensitivity::Base)
+                .numeric(true),
+        );
+        assert_eq!(col.compare("café", "CAFE"), Ordering::Equal);
+        let mut files = vec!["img10.png", "img2.png", "img1.png", "img20.png"];
+        col.sort_str_slice(&mut files);
+        assert_eq!(files, vec!["img1.png", "img2.png", "img10.png", "img20.png"]);
+
+        // Swedish places 'ö' after 'z', whereas German folds 'ö' near 'o'
+        let sv = Collator::new(&Locale::parse("sv").unwrap());
+        let de = Collator::new(&Locale::parse("de").unwrap());
+        assert_eq!(sv.compare("z", "ö"), Ordering::Less);
+        assert_eq!(de.compare("ö", "z"), Ordering::Less);
+    }
+}

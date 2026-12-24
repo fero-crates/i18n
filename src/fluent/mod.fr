@@ -1,0 +1,583 @@
+//! Mozilla Fluent (`.ftl`) resource parser, bundle, typed values, and custom function registry.
+
+pub(crate) mod ast;
+mod binary;
+mod parser;
+mod resolver;
+
+use std::{collections::HashMap, rc::Rc};
+
+use crate::{
+    data::{LocaleDataProvider, StaticDataProvider},
+    error::{Diagnostic, Error, Result},
+    fluent::{
+        ast::{Entry, Message, Term},
+        parser::parse_ftl,
+        resolver::EvalContext,
+    },
+    format::DateTimeParts,
+    locale::Locale,
+    plural::PluralRuleType,
+};
+
+/// Signature for a custom Fluent function registered via [`FluentBundle::add_function`].
+pub type CustomFunction =
+    Rc<dyn Fn(&[FluentValue], &[(String, FluentValue)], &Locale) -> FluentValue>;
+
+/// Typed runtime value passed into Fluent message arguments (`$var`) or returned by functions.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FluentValue {
+    /// UTF-8 string value.
+    String(String),
+    /// Numeric value with optional pre-formatted text and CLDR plural rule type.
+    Number {
+        /// Numeric value.
+        value: f64,
+        /// Optional exact decimal representation preserving trailing zeros for CLDR `v` operand.
+        raw: Option<String>,
+        /// Optional pre-formatted display string (produced by `NUMBER(...)`).
+        formatted: Option<String>,
+        /// Cardinal or ordinal plural rule type used when selected in `{ ... -> ... }`.
+        rule_type: PluralRuleType,
+    },
+    /// Civil date/time value formatted by `DATETIME(...)` or default medium date format.
+    DateTime(DateTimeParts),
+    /// List of strings formatted by `LIST(...)` or default conjunction list format.
+    List(Vec<String>),
+}
+
+impl FluentValue {
+    /// Extracts a string slice if this value is [`FluentValue::String`].
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            FluentValue::String(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Extracts a numeric `f64` if this value is [`FluentValue::Number`].
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            FluentValue::Number { value, .. } => Some(*value),
+            _ => None,
+        }
+    }
+
+    /// Creates a [`FluentValue::Number`] with exact decimal text preserved (e.g. `"1.0"`).
+    pub fn decimal(raw: impl Into<String>) -> FluentValue {
+        let s = raw.into();
+        let value = s.parse::<f64>().unwrap_or(0.0);
+        FluentValue::Number {
+            value,
+            raw: Some(s),
+            formatted: None,
+            rule_type: PluralRuleType::Cardinal,
+        }
+    }
+}
+
+impl From<&str> for FluentValue {
+    fn from(s: &str) -> FluentValue {
+        FluentValue::String(s.to_string())
+    }
+}
+
+impl From<String> for FluentValue {
+    fn from(s: String) -> FluentValue {
+        FluentValue::String(s)
+    }
+}
+
+impl From<i32> for FluentValue {
+    fn from(v: i32) -> FluentValue {
+        FluentValue::Number {
+            value: v as f64,
+            raw: None,
+            formatted: None,
+            rule_type: PluralRuleType::Cardinal,
+        }
+    }
+}
+
+impl From<i64> for FluentValue {
+    fn from(v: i64) -> FluentValue {
+        FluentValue::Number {
+            value: v as f64,
+            raw: None,
+            formatted: None,
+            rule_type: PluralRuleType::Cardinal,
+        }
+    }
+}
+
+impl From<usize> for FluentValue {
+    fn from(v: usize) -> FluentValue {
+        FluentValue::Number {
+            value: v as f64,
+            raw: None,
+            formatted: None,
+            rule_type: PluralRuleType::Cardinal,
+        }
+    }
+}
+
+impl From<f32> for FluentValue {
+    fn from(v: f32) -> FluentValue {
+        FluentValue::Number {
+            value: v as f64,
+            raw: None,
+            formatted: None,
+            rule_type: PluralRuleType::Cardinal,
+        }
+    }
+}
+
+impl From<f64> for FluentValue {
+    fn from(v: f64) -> FluentValue {
+        FluentValue::Number {
+            value: v,
+            raw: None,
+            formatted: None,
+            rule_type: PluralRuleType::Cardinal,
+        }
+    }
+}
+
+impl From<DateTimeParts> for FluentValue {
+    fn from(dt: DateTimeParts) -> FluentValue {
+        FluentValue::DateTime(dt)
+    }
+}
+
+impl From<Vec<String>> for FluentValue {
+    fn from(items: Vec<String>) -> FluentValue {
+        FluentValue::List(items)
+    }
+}
+
+/// Named argument map passed when formatting a Fluent message.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FluentArgs {
+    entries: HashMap<String, FluentValue>,
+}
+
+impl FluentArgs {
+    /// Creates an empty [`FluentArgs`] map.
+    pub fn new() -> FluentArgs {
+        FluentArgs {
+            entries: HashMap::new(),
+        }
+    }
+
+    /// Inserts `key = value` and returns `self` for chaining.
+    pub fn with<V: Into<FluentValue>>(mut self, key: impl Into<String>, value: V) -> FluentArgs {
+        self.entries.insert(key.into(), value.into());
+        self
+    }
+
+    /// Inserts or replaces `key = value` in place.
+    pub fn insert<V: Into<FluentValue>>(&mut self, key: impl Into<String>, value: V) {
+        self.entries.insert(key.into(), value.into());
+    }
+
+    /// Retrieves a variable value by name.
+    pub fn get(&self, key: &str) -> Option<&FluentValue> {
+        self.entries.get(key)
+    }
+
+    /// Returns `true` when no arguments are present.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+/// Parsed Fluent (`.ftl`) resource containing entries and any recoverable parse diagnostics.
+#[derive(Clone, Debug)]
+pub struct FluentResource {
+    pub(crate) entries: Vec<Entry>,
+    pub(crate) diagnostics: Vec<Diagnostic>,
+}
+
+impl FluentResource {
+    /// Parses `source` resiliently: syntax errors are recorded in [`FluentResource::diagnostics`]
+    /// while valid entries are preserved.
+    pub fn parse(source: &str) -> FluentResource {
+        let (entries, diagnostics) = parse_ftl(source);
+        FluentResource {
+            entries,
+            diagnostics,
+        }
+    }
+
+    /// Parses `source` strictly, returning an [`Error::ParseError`] on the first syntax error.
+    pub fn parse_strict(source: &str) -> Result<FluentResource> {
+        let res = FluentResource::parse(source);
+        if let Some(diag) = res.diagnostics.first() {
+            return Err(Error::ParseError {
+                line: diag.line.unwrap_or(1),
+                column: diag.column.unwrap_or(1),
+                message: diag.message.clone(),
+            });
+        }
+        Ok(res)
+    }
+
+    /// Returns non-fatal syntax diagnostics produced while parsing this resource.
+    pub fn diagnostics(&self) -> &[Diagnostic] {
+        &self.diagnostics
+    }
+
+    /// Returns the number of top-level messages and terms parsed.
+    pub fn entry_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Compiles this parsed resource into a compact, checksummed `.ftlb` binary representation
+    /// that can be embedded in a binary or loaded at runtime without running the FTL parser.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        binary::encode_entries(&self.entries)
+    }
+
+    /// Decodes a pre-compiled `.ftlb` binary resource produced by [`FluentResource::to_bytes`] or
+    /// the `ftlc` compiler tool.
+    pub fn from_bytes(bytes: &[u8]) -> Result<FluentResource> {
+        let entries = binary::decode_entries(bytes)?;
+        Ok(FluentResource {
+            entries,
+            diagnostics: Vec::new(),
+        })
+    }
+
+    /// Returns a sorted summary of message IDs, their attribute names, and referenced `$variable`
+    /// names (useful for inspection tools such as `ftlc inspect`).
+    pub fn inspect_summary(&self) -> (Vec<(String, Vec<String>, Vec<String>)>, Vec<String>) {
+        let mut msgs: Vec<(String, Vec<String>, Vec<String>)> = Vec::new();
+        let mut terms: Vec<String> = Vec::new();
+        for entry in self.entries.iter() {
+            match entry {
+                Entry::Message(m) => {
+                    let mut attrs: Vec<String> =
+                        m.attributes.iter().map(|a| a.id.clone()).collect();
+                    attrs.sort();
+                    let mut vars = std::collections::BTreeSet::new();
+                    if let Some(ref p) = m.value {
+                        p.collect_variables(&mut vars);
+                    }
+                    for a in m.attributes.iter() {
+                        a.value.collect_variables(&mut vars);
+                    }
+                    let var_vec: Vec<String> = vars.into_iter().collect();
+                    msgs.push((m.id.clone(), attrs, var_vec));
+                }
+                Entry::Term(t) => {
+                    terms.push(t.id.clone());
+                }
+            }
+        }
+        msgs.sort_by(|a, b| a.0.cmp(&b.0));
+        terms.sort();
+        (msgs, terms)
+    }
+}
+
+/// Single-locale Fluent message bundle with built-in CLDR formatting functions, custom function
+/// hooks, and optional Unicode BiDi isolation.
+///
+/// # Examples
+/// ```fero
+/// use i18n::{FluentArgs, FluentBundle, FluentResource, Locale};
+///
+/// let mut bundle = FluentBundle::new(Locale::en_us());
+/// bundle.add_resource(FluentResource::parse(
+///     "emails = { $count ->\n    [0] No unread emails\n    [one] One unread email\n   *[other] { $count } unread emails\n}\n"
+/// ));
+/// let (text, diags) = bundle.format("emails", &FluentArgs::new().with("count", 5));
+/// assert_eq!(text.as_deref(), Some("5 unread emails"));
+/// assert!(diags.is_empty());
+/// ```
+pub struct FluentBundle {
+    pub(crate) locale: Locale,
+    pub(crate) messages: HashMap<String, Message>,
+    pub(crate) terms: HashMap<String, Term>,
+    pub(crate) functions: HashMap<String, CustomFunction>,
+    pub(crate) data_provider: Rc<dyn LocaleDataProvider>,
+    pub(crate) use_isolating: bool,
+    pub(crate) parse_diagnostics: Vec<Diagnostic>,
+}
+
+impl FluentBundle {
+    /// Creates an empty [`FluentBundle`] for `locale`.
+    ///
+    /// Unicode BiDi isolation (`\u{2068}...\u{2069}`) is enabled automatically for RTL locales
+    /// (such as Arabic and Hebrew) and can be configured explicitly with
+    /// [`FluentBundle::set_use_isolating`].
+    pub fn new(locale: Locale) -> FluentBundle {
+        let is_rtl = locale.direction().is_rtl();
+        FluentBundle {
+            locale,
+            messages: HashMap::new(),
+            terms: HashMap::new(),
+            functions: HashMap::new(),
+            data_provider: Rc::new(StaticDataProvider),
+            use_isolating: is_rtl,
+            parse_diagnostics: Vec::new(),
+        }
+    }
+
+    /// Returns the [`Locale`] of this bundle.
+    #[inline]
+    pub fn locale(&self) -> &Locale {
+        &self.locale
+    }
+
+    /// Enables or disables Unicode BiDi isolation marks (`FSI`/`PDI`) around interpolated
+    /// placeables.
+    pub fn set_use_isolating(&mut self, enabled: bool) {
+        self.use_isolating = enabled;
+    }
+
+    /// Replaces the [`LocaleDataProvider`] used by built-in formatting functions.
+    pub fn set_data_provider(&mut self, provider: Rc<dyn LocaleDataProvider>) {
+        self.data_provider = provider;
+    }
+
+    /// Registers a custom Fluent function (e.g. `"UPPER"`, `"MASK"`) callable from `.ftl` files.
+    pub fn add_function<F>(&mut self, name: impl Into<String>, func: F)
+    where
+        F: Fn(&[FluentValue], &[(String, FluentValue)], &Locale) -> FluentValue + 'static,
+    {
+        self.functions.insert(name.into(), Rc::new(func));
+    }
+
+    /// Merges all entries from `resource` into this bundle (later entries override earlier ones
+    /// with the same ID, supporting layered translation overrides).
+    pub fn add_resource(&mut self, resource: FluentResource) {
+        self.parse_diagnostics.extend(resource.diagnostics);
+        for entry in resource.entries {
+            match entry {
+                Entry::Message(m) => {
+                    self.messages.insert(m.id.clone(), m);
+                }
+                Entry::Term(t) => {
+                    self.terms.insert(t.id.clone(), t);
+                }
+            }
+        }
+    }
+
+    /// Convenience helper adding a single literal key-value message (used by JSON/TOML loaders).
+    pub fn add_simple_message(&mut self, id: impl Into<String>, text: impl Into<String>) {
+        let id_str = id.into();
+        let src = format!("{} = {}\n", id_str, text.into());
+        let res = FluentResource::parse(&src);
+        if res.diagnostics.is_empty() && !res.entries.is_empty() {
+            self.add_resource(res);
+        } else {
+            self.messages.insert(
+                id_str.clone(),
+                Message {
+                    id: id_str,
+                    value: Some(crate::fluent::ast::Pattern {
+                        elements: vec![crate::fluent::ast::PatternElement::Text(src)],
+                    }),
+                    attributes: Vec::new(),
+                },
+            );
+        }
+    }
+
+    /// Returns `true` if `id` exists as a message in this bundle.
+    pub fn has_message(&self, id: &str) -> bool {
+        self.messages.contains_key(id)
+    }
+
+    /// Returns `true` if message `id` has an attribute named `attr`.
+    pub fn has_attribute(&self, id: &str, attr: &str) -> bool {
+        self.messages
+            .get(id)
+            .is_some_and(|m| m.attributes.iter().any(|a| a.id == attr))
+    }
+
+    /// Returns accumulated parse diagnostics from all resources added to this bundle.
+    pub fn parse_diagnostics(&self) -> &[Diagnostic] {
+        &self.parse_diagnostics
+    }
+
+    /// Exports all merged messages and terms in this bundle as a single deterministic
+    /// [`FluentResource`] (ordered by identifier) suitable for `.ftlb` binary compilation.
+    pub fn to_resource(&self) -> FluentResource {
+        let mut term_keys: Vec<&String> = self.terms.keys().collect();
+        term_keys.sort();
+        let mut msg_keys: Vec<&String> = self.messages.keys().collect();
+        msg_keys.sort();
+        let mut entries = Vec::with_capacity(term_keys.len() + msg_keys.len());
+        for tk in term_keys {
+            if let Some(t) = self.terms.get(tk) {
+                entries.push(Entry::Term(t.clone()));
+            }
+        }
+        for mk in msg_keys {
+            if let Some(m) = self.messages.get(mk) {
+                entries.push(Entry::Message(m.clone()));
+            }
+        }
+        FluentResource {
+            entries,
+            diagnostics: Vec::new(),
+        }
+    }
+
+    /// Encodes all merged messages and terms in this bundle directly into `.ftlb` binary bytes.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        self.to_resource().to_bytes()
+    }
+
+    /// Formats message `id` with `args`, returning `(Option<String>, Vec<Diagnostic>)`.
+    pub fn format(&self, id: &str, args: &FluentArgs) -> (Option<String>, Vec<Diagnostic>) {
+        let Some(msg) = self.messages.get(id) else {
+            return (None, Vec::new());
+        };
+        let Some(ref pat) = msg.value else {
+            return (None, Vec::new());
+        };
+        let mut diags = Vec::new();
+        let mut ctx = EvalContext::new(self, args, &mut diags);
+        ctx.active_stack.push(id.to_string());
+        let out = ctx.eval_pattern(pat);
+        (Some(out), diags)
+    }
+
+    /// Formats attribute `id.attribute` with `args`, returning `(Option<String>, Vec<Diagnostic>)`.
+    pub fn format_attribute(
+        &self,
+        id: &str,
+        attribute: &str,
+        args: &FluentArgs,
+    ) -> (Option<String>, Vec<Diagnostic>) {
+        let Some(msg) = self.messages.get(id) else {
+            return (None, Vec::new());
+        };
+        let Some(attr) = msg.attributes.iter().find(|a| a.id == attribute) else {
+            return (None, Vec::new());
+        };
+        let mut diags = Vec::new();
+        let mut ctx = EvalContext::new(self, args, &mut diags);
+        ctx.active_stack.push(format!("{}.{}", id, attribute));
+        let out = ctx.eval_pattern(&attr.value);
+        (Some(out), diags)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fluent_select_terms_attributes_and_builtins() {
+        let mut bundle = FluentBundle::new(Locale::en_us());
+        bundle.add_resource(FluentResource::parse(
+            r#"
+-brand = Fero
+    .gender = neuter
+
+welcome = Welcome to { -brand }, { $user }!
+login-btn = Sign In
+    .tooltip = Sign in to your { -brand } account
+
+files = { $count ->
+    [0] No files selected
+    [one] 1 file selected
+   *[other] { $count } files selected
+}
+
+rank = You finished { $pos }{ NUMBER($pos, type: "ordinal") ->
+    [one] st
+    [two] nd
+    [few] rd
+   *[other] th
+}!
+
+price-tag = Total: { CURRENCY($amount, currency: "USD") }
+"#,
+        ));
+        assert!(bundle.parse_diagnostics().is_empty());
+
+        let (w, d) = bundle.format("welcome", &FluentArgs::new().with("user", "Alice"));
+        assert_eq!(w.as_deref(), Some("Welcome to Fero, Alice!"));
+        assert!(d.is_empty());
+
+        let (tip, _) = bundle.format_attribute("login-btn", "tooltip", &FluentArgs::new());
+        assert_eq!(tip.as_deref(), Some("Sign in to your Fero account"));
+
+        let (f0, _) = bundle.format("files", &FluentArgs::new().with("count", 0));
+        let (f1, _) = bundle.format("files", &FluentArgs::new().with("count", 1));
+        let (f7, _) = bundle.format("files", &FluentArgs::new().with("count", 7));
+        assert_eq!(f0.as_deref(), Some("No files selected"));
+        assert_eq!(f1.as_deref(), Some("1 file selected"));
+        assert_eq!(f7.as_deref(), Some("7 files selected"));
+
+        let (r1, _) = bundle.format("rank", &FluentArgs::new().with("pos", 1));
+        let (r2, _) = bundle.format("rank", &FluentArgs::new().with("pos", 2));
+        let (r3, _) = bundle.format("rank", &FluentArgs::new().with("pos", 3));
+        let (r11, _) = bundle.format("rank", &FluentArgs::new().with("pos", 11));
+        let (r22, _) = bundle.format("rank", &FluentArgs::new().with("pos", 22));
+        assert_eq!(r1.as_deref(), Some("You finished 1st!"));
+        assert_eq!(r2.as_deref(), Some("You finished 2nd!"));
+        assert_eq!(r3.as_deref(), Some("You finished 3rd!"));
+        assert_eq!(r11.as_deref(), Some("You finished 11th!"));
+        assert_eq!(r22.as_deref(), Some("You finished 22nd!"));
+
+        let (price, _) = bundle.format("price-tag", &FluentArgs::new().with("amount", 19.99));
+        assert_eq!(price.as_deref(), Some("Total: $19.99"));
+    }
+
+    #[test]
+    fn fluent_russian_plurals_and_bidi_isolation() {
+        let mut ru = FluentBundle::new(Locale::parse("ru-RU").unwrap());
+        ru.add_resource(FluentResource::parse(
+            r#"
+msgs = { $n ->
+    [one] { $n } сообщение
+    [few] { $n } сообщения
+   *[many] { $n } сообщений
+}
+"#,
+        ));
+        assert_eq!(
+            ru.format("msgs", &FluentArgs::new().with("n", 1)).0.as_deref(),
+            Some("1 сообщение")
+        );
+        assert_eq!(
+            ru.format("msgs", &FluentArgs::new().with("n", 3)).0.as_deref(),
+            Some("3 сообщения")
+        );
+        assert_eq!(
+            ru.format("msgs", &FluentArgs::new().with("n", 5)).0.as_deref(),
+            Some("5 сообщений")
+        );
+        assert_eq!(
+            ru.format("msgs", &FluentArgs::new().with("n", 21)).0.as_deref(),
+            Some("21 сообщение")
+        );
+
+        let mut ar = FluentBundle::new(Locale::parse("ar-EG").unwrap());
+        ar.add_resource(FluentResource::parse("hi = مرحبا { $name }!\n"));
+        let (out, _) = ar.format("hi", &FluentArgs::new().with("name", "Fero"));
+        assert_eq!(out.as_deref(), Some("مرحبا \u{2068}Fero\u{2069}!"));
+    }
+
+    #[test]
+    fn fluent_cyclic_reference_and_missing_var_never_panic() {
+        let mut b = FluentBundle::new(Locale::en_us());
+        b.add_resource(FluentResource::parse(
+            "a = { b }\nb = { a }\nneed = Hi { $who }\n",
+        ));
+        let (cyc, d1) = b.format("a", &FluentArgs::new());
+        assert!(cyc.is_some());
+        assert!(!d1.is_empty());
+
+        let (miss, d2) = b.format("need", &FluentArgs::new());
+        assert_eq!(miss.as_deref(), Some("Hi {$who}"));
+        assert_eq!(d2.len(), 1);
+    }
+}

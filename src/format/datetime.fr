@@ -1,0 +1,534 @@
+//! Locale-aware date/time formatting and relative time formatting (`"3 minutes ago"`, `"昨天"`,
+//! `"后天"`), with optional `chrono` interoperability.
+
+use crate::{
+    data::{DateTimeSymbols, LocaleDataProvider, RelativeUnit, StaticDataProvider},
+    format::NumberingSystem,
+    locale::Locale,
+    plural::{PluralCategory, PluralRuleType, PluralRules},
+};
+
+/// Zero-dependency broken-down civil date and time components.
+///
+/// When the `chrono` feature is enabled, `chrono::NaiveDate`, `chrono::NaiveDateTime`, and
+/// `chrono::DateTime<Tz>` convert directly into [`DateTimeParts`] via `From`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DateTimeParts {
+    /// Proleptic Gregorian year (e.g. `2026`).
+    pub year: i32,
+    /// Month in `1..=12`.
+    pub month: u8,
+    /// Day of month in `1..=31`.
+    pub day: u8,
+    /// Hour in `0..=23`.
+    pub hour: u8,
+    /// Minute in `0..=59`.
+    pub minute: u8,
+    /// Second in `0..=59`.
+    pub second: u8,
+    /// Optional weekday (`0 = Sunday .. 6 = Saturday`); computed automatically when `None`.
+    pub weekday: Option<u8>,
+    /// Optional timezone designator (e.g. `"UTC"`, `"CST"`, `"+08:00"`).
+    pub tz_label: Option<String>,
+}
+
+impl DateTimeParts {
+    /// Creates a date-only [`DateTimeParts`] (`00:00:00`).
+    pub fn date(year: i32, month: u8, day: u8) -> DateTimeParts {
+        DateTimeParts {
+            year,
+            month: month.clamp(1, 12),
+            day: day.clamp(1, 31),
+            hour: 0,
+            minute: 0,
+            second: 0,
+            weekday: None,
+            tz_label: None,
+        }
+    }
+
+    /// Creates a full civil date and time [`DateTimeParts`].
+    pub fn ymd_hms(
+        year: i32,
+        month: u8,
+        day: u8,
+        hour: u8,
+        minute: u8,
+        second: u8,
+    ) -> DateTimeParts {
+        DateTimeParts {
+            year,
+            month: month.clamp(1, 12),
+            day: day.clamp(1, 31),
+            hour: hour.min(23),
+            minute: minute.min(59),
+            second: second.min(59),
+            weekday: None,
+            tz_label: None,
+        }
+    }
+
+    /// Attaches a timezone label (such as `"UTC"` or `"GMT+8"`).
+    pub fn with_tz(mut self, label: impl Into<String>) -> DateTimeParts {
+        self.tz_label = Some(label.into());
+        self
+    }
+
+    /// Returns the weekday (`0 = Sunday .. 6 = Saturday`), computing it via Sakamoto's algorithm
+    /// when not explicitly supplied.
+    pub fn effective_weekday(&self) -> usize {
+        if let Some(wd) = self.weekday {
+            return (wd as usize) % 7;
+        }
+        sakamoto_weekday(self.year, self.month, self.day)
+    }
+}
+
+/// Sakamoto's algorithm returning `0 = Sunday .. 6 = Saturday`.
+fn sakamoto_weekday(year: i32, month: u8, day: u8) -> usize {
+    let t: [i32; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
+    let mut y = year;
+    let m = (month as usize).clamp(1, 12);
+    if m < 3 {
+        y -= 1;
+    }
+    let w = (y + y / 4 - y / 100 + y / 400 + t[m - 1] + (day as i32)).rem_euclid(7);
+    w as usize
+}
+
+#[cfg(feature = "chrono")]
+impl From<chrono::NaiveDate> for DateTimeParts {
+    fn from(d: chrono::NaiveDate) -> DateTimeParts {
+        use chrono::Datelike;
+        DateTimeParts::date(d.year(), d.month() as u8, d.day() as u8)
+    }
+}
+
+#[cfg(feature = "chrono")]
+impl From<chrono::NaiveDateTime> for DateTimeParts {
+    fn from(dt: chrono::NaiveDateTime) -> DateTimeParts {
+        use chrono::{Datelike, Timelike};
+        DateTimeParts::ymd_hms(
+            dt.year(),
+            dt.month() as u8,
+            dt.day() as u8,
+            dt.hour() as u8,
+            dt.minute() as u8,
+            dt.second() as u8,
+        )
+    }
+}
+
+#[cfg(feature = "chrono")]
+impl<Tz: chrono::TimeZone> From<chrono::DateTime<Tz>> for DateTimeParts {
+    fn from(dt: chrono::DateTime<Tz>) -> DateTimeParts {
+        use chrono::{Datelike, Timelike};
+        DateTimeParts::ymd_hms(
+            dt.year(),
+            dt.month() as u8,
+            dt.day() as u8,
+            dt.hour() as u8,
+            dt.minute() as u8,
+            dt.second() as u8,
+        )
+        .with_tz(dt.offset().to_string())
+    }
+}
+
+/// Preset date formatting verbosity.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum DateStyle {
+    /// Full date including weekday (e.g. `"Thursday, December 24, 2026"` /
+    /// `"2026年12月24日星期四"`).
+    Full,
+    /// Long date (e.g. `"December 24, 2026"` / `"2026年12月24日"`).
+    Long,
+    /// Medium date (e.g. `"Dec 24, 2026"` / `"24.12.2026"`).
+    Medium,
+    /// Compact numeric date (e.g. `"12/24/26"` / `"2026/12/24"`).
+    Short,
+}
+
+/// Preset time formatting verbosity.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum TimeStyle {
+    /// Full time including seconds and timezone.
+    Full,
+    /// Long time including seconds and timezone.
+    Long,
+    /// Medium time including hours, minutes, and seconds.
+    Medium,
+    /// Short time including hours and minutes.
+    Short,
+}
+
+/// Configuration options for [`DateTimeFormatter`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DateTimeFormatOptions {
+    /// Optional date presentation style.
+    pub date_style: Option<DateStyle>,
+    /// Optional time presentation style.
+    pub time_style: Option<TimeStyle>,
+    /// Explicit override for 12-hour (`Some(true)`) or 24-hour (`Some(false)`) clock.
+    pub hour12: Option<bool>,
+    /// Optional numbering system override.
+    pub numbering_system: Option<NumberingSystem>,
+}
+
+impl Default for DateTimeFormatOptions {
+    fn default() -> DateTimeFormatOptions {
+        DateTimeFormatOptions {
+            date_style: Some(DateStyle::Medium),
+            time_style: None,
+            hour12: None,
+            numbering_system: None,
+        }
+    }
+}
+
+impl DateTimeFormatOptions {
+    /// Creates date-only formatting options.
+    pub fn date(style: DateStyle) -> DateTimeFormatOptions {
+        DateTimeFormatOptions {
+            date_style: Some(style),
+            time_style: None,
+            hour12: None,
+            numbering_system: None,
+        }
+    }
+
+    /// Creates time-only formatting options.
+    pub fn time(style: TimeStyle) -> DateTimeFormatOptions {
+        DateTimeFormatOptions {
+            date_style: None,
+            time_style: Some(style),
+            hour12: None,
+            numbering_system: None,
+        }
+    }
+
+    /// Creates combined date and time formatting options.
+    pub fn date_time(date: DateStyle, time: TimeStyle) -> DateTimeFormatOptions {
+        DateTimeFormatOptions {
+            date_style: Some(date),
+            time_style: Some(time),
+            hour12: None,
+            numbering_system: None,
+        }
+    }
+
+    /// Overrides the 12-hour vs 24-hour clock preference.
+    pub fn hour12(mut self, use_12h: bool) -> DateTimeFormatOptions {
+        self.hour12 = Some(use_12h);
+        self
+    }
+}
+
+/// Locale-aware civil date and time formatter.
+///
+/// # Examples
+/// ```fero
+/// use i18n::{DateStyle, DateTimeFormatOptions, DateTimeFormatter, DateTimeParts, Locale};
+///
+/// let dt = DateTimeParts::ymd_hms(2026, 12, 24, 15, 5, 9);
+/// let zh = DateTimeFormatter::new(
+///     &Locale::zh_cn(),
+///     DateTimeFormatOptions::date(DateStyle::Full),
+/// );
+/// assert_eq!(zh.format(&dt), "2026年12月24日星期四");
+///
+/// let us = DateTimeFormatter::new(
+///     &Locale::en_us(),
+///     DateTimeFormatOptions::date(DateStyle::Long),
+/// );
+/// assert_eq!(us.format(&dt), "December 24, 2026");
+/// ```
+#[derive(Clone, Debug)]
+pub struct DateTimeFormatter {
+    options: DateTimeFormatOptions,
+    symbols: DateTimeSymbols,
+    default_num_sys: NumberingSystem,
+}
+
+impl DateTimeFormatter {
+    /// Creates a [`DateTimeFormatter`] using [`StaticDataProvider`].
+    pub fn new(locale: &Locale, options: DateTimeFormatOptions) -> DateTimeFormatter {
+        DateTimeFormatter::with_provider(locale, options, &StaticDataProvider)
+    }
+
+    /// Creates a [`DateTimeFormatter`] backed by a custom [`LocaleDataProvider`].
+    pub fn with_provider(
+        locale: &Locale,
+        options: DateTimeFormatOptions,
+        provider: &dyn LocaleDataProvider,
+    ) -> DateTimeFormatter {
+        let num_sym = provider.number_symbols(locale);
+        let default_num_sys = NumberingSystem::parse(&num_sym.default_numbering_system)
+            .unwrap_or(NumberingSystem::Latn);
+        DateTimeFormatter {
+            options,
+            symbols: provider.datetime_symbols(locale),
+            default_num_sys,
+        }
+    }
+
+    /// Formats `parts` according to the configured locale and date/time styles.
+    pub fn format(&self, parts: &DateTimeParts) -> String {
+        let date_str = self.options.date_style.map(|ds| {
+            let pat = match ds {
+                DateStyle::Full => self.symbols.date_full.as_str(),
+                DateStyle::Long => self.symbols.date_long.as_str(),
+                DateStyle::Medium => self.symbols.date_medium.as_str(),
+                DateStyle::Short => self.symbols.date_short.as_str(),
+            };
+            self.expand_pattern(pat, parts)
+        });
+
+        let time_str = self.options.time_style.map(|ts| {
+            let pat = match ts {
+                TimeStyle::Full => self.symbols.time_full.as_str(),
+                TimeStyle::Long => self.symbols.time_long.as_str(),
+                TimeStyle::Medium => self.symbols.time_medium.as_str(),
+                TimeStyle::Short => self.symbols.time_short.as_str(),
+            };
+            let adjusted = match self.options.hour12 {
+                Some(true) => pat.replace("{HH}", "{h}").replace("{H}", "{h}"),
+                Some(false) => pat
+                    .replace("{hh}", "{HH}")
+                    .replace("{h}", "{HH}")
+                    .replace(" {a}", "")
+                    .replace("{a} ", "")
+                    .replace("{a}", ""),
+                None => pat.to_string(),
+            };
+            self.expand_pattern(&adjusted, parts)
+        });
+
+        let combined = match (date_str, time_str) {
+            (Some(d), Some(t)) => self
+                .symbols
+                .datetime_join
+                .replace("{date}", &d)
+                .replace("{time}", &t),
+            (Some(d), None) => d,
+            (None, Some(t)) => t,
+            (None, None) => self.expand_pattern(&self.symbols.date_medium, parts),
+        };
+
+        let sys = self
+            .options
+            .numbering_system
+            .unwrap_or(self.default_num_sys);
+        sys.transliterate(&combined).trim().to_string()
+    }
+
+    fn expand_pattern(&self, pat: &str, parts: &DateTimeParts) -> String {
+        let month_idx = (parts.month as usize).clamp(1, 12) - 1;
+        let wd_idx = parts.effective_weekday();
+        let h24 = parts.hour;
+        let h12 = match h24 % 12 {
+            0 => 12,
+            v => v,
+        };
+        let am_pm = if h24 < 12 {
+            self.symbols.am.as_str()
+        } else {
+            self.symbols.pm.as_str()
+        };
+        let tz = parts.tz_label.as_deref().unwrap_or("UTC");
+        let yy = parts.year.rem_euclid(100);
+
+        pat.replace("{YYYY}", &format!("{:04}", parts.year))
+            .replace("{YY}", &format!("{:02}", yy))
+            .replace("{MMMM}", &self.symbols.months_wide[month_idx])
+            .replace("{MMM}", &self.symbols.months_short[month_idx])
+            .replace("{MM}", &format!("{:02}", parts.month))
+            .replace("{M}", &format!("{}", parts.month))
+            .replace("{DD}", &format!("{:02}", parts.day))
+            .replace("{D}", &format!("{}", parts.day))
+            .replace("{EEEE}", &self.symbols.weekdays_wide[wd_idx])
+            .replace("{EEE}", &self.symbols.weekdays_short[wd_idx])
+            .replace("{HH}", &format!("{:02}", h24))
+            .replace("{H}", &format!("{}", h24))
+            .replace("{hh}", &format!("{:02}", h12))
+            .replace("{h}", &format!("{}", h12))
+            .replace("{mm}", &format!("{:02}", parts.minute))
+            .replace("{m}", &format!("{}", parts.minute))
+            .replace("{ss}", &format!("{:02}", parts.second))
+            .replace("{s}", &format!("{}", parts.second))
+            .replace("{a}", am_pm)
+            .replace("{tz}", tz)
+    }
+}
+
+/// Controls whether [`RelativeTimeFormatter`] prefers natural words (`"yesterday"`, `"昨天"`) or
+/// always renders a numeric offset (`"1 day ago"`, `"1天前"`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum RelativeTimeNumeric {
+    /// Use idiomatic natural words (`"yesterday"`, `"today"`, `"tomorrow"`, `"后天"`) when
+    /// available.
+    Auto,
+    /// Always include the numeric offset (`"1 day ago"`, `"in 0 days"`).
+    Always,
+}
+
+/// Locale-aware relative time formatter (e.g. `"3 minutes ago"`, `"yesterday"`, `"后天"`).
+///
+/// # Examples
+/// ```fero
+/// use i18n::{Locale, RelativeTimeFormatter, RelativeTimeNumeric, RelativeUnit};
+///
+/// let zh = RelativeTimeFormatter::new(&Locale::zh_cn(), RelativeTimeNumeric::Auto);
+/// assert_eq!(zh.format(-1, RelativeUnit::Day), "昨天");
+/// assert_eq!(zh.format(2, RelativeUnit::Day), "后天");
+/// assert_eq!(zh.format(-5, RelativeUnit::Minute), "5分钟前");
+/// ```
+#[derive(Clone, Debug)]
+pub struct RelativeTimeFormatter {
+    locale: Locale,
+    numeric: RelativeTimeNumeric,
+    plural_rules: PluralRules,
+    num_sys: NumberingSystem,
+}
+
+impl RelativeTimeFormatter {
+    /// Creates a [`RelativeTimeFormatter`] for `locale`.
+    pub fn new(locale: &Locale, numeric: RelativeTimeNumeric) -> RelativeTimeFormatter {
+        let num_sym = StaticDataProvider.number_symbols(locale);
+        let num_sys = NumberingSystem::parse(&num_sym.default_numbering_system)
+            .unwrap_or(NumberingSystem::Latn);
+        RelativeTimeFormatter {
+            locale: locale.clone(),
+            numeric,
+            plural_rules: PluralRules::new(locale, PluralRuleType::Cardinal),
+            num_sys,
+        }
+    }
+
+    /// Formats a signed offset (`< 0` = past, `0` = current, `> 0` = future) in `unit`.
+    pub fn format(&self, value: i64, unit: RelativeUnit) -> String {
+        self.format_with_provider(value, unit, &StaticDataProvider)
+    }
+
+    /// Formats a signed offset using a custom [`LocaleDataProvider`].
+    pub fn format_with_provider(
+        &self,
+        value: i64,
+        unit: RelativeUnit,
+        provider: &dyn LocaleDataProvider,
+    ) -> String {
+        let pats = provider.relative_unit(&self.locale, unit);
+        if self.numeric == RelativeTimeNumeric::Auto {
+            match value {
+                -2 => {
+                    if let Some(ref w) = pats.prev2_word {
+                        return w.clone();
+                    }
+                }
+                -1 => {
+                    if let Some(ref w) = pats.prev_word {
+                        return w.clone();
+                    }
+                }
+                0 => {
+                    if let Some(ref w) = pats.current_word {
+                        return w.clone();
+                    }
+                }
+                1 => {
+                    if let Some(ref w) = pats.next_word {
+                        return w.clone();
+                    }
+                }
+                2 => {
+                    if let Some(ref w) = pats.next2_word {
+                        return w.clone();
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let abs = value.unsigned_abs();
+        let cat = self.plural_rules.select_int(value);
+        let tpl = if value < 0 {
+            if cat == PluralCategory::One {
+                pats.past_one.as_str()
+            } else {
+                pats.past_other.as_str()
+            }
+        } else if cat == PluralCategory::One {
+            pats.future_one.as_str()
+        } else {
+            pats.future_other.as_str()
+        };
+
+        let num_str = self.num_sys.transliterate(&abs.to_string());
+        tpl.replace("{0}", &num_str)
+    }
+
+    /// Formats a signed delta in seconds by automatically choosing the largest natural unit
+    /// (`Second`, `Minute`, `Hour`, `Day`, `Week`, `Month`, or `Year`).
+    pub fn format_seconds(&self, delta_seconds: i64) -> String {
+        let abs = delta_seconds.unsigned_abs();
+        if abs < 60 {
+            self.format(delta_seconds, RelativeUnit::Second)
+        } else if abs < 3600 {
+            self.format(delta_seconds / 60, RelativeUnit::Minute)
+        } else if abs < 86_400 {
+            self.format(delta_seconds / 3600, RelativeUnit::Hour)
+        } else if abs < 86_400 * 7 {
+            self.format(delta_seconds / 86_400, RelativeUnit::Day)
+        } else if abs < 86_400 * 30 {
+            self.format(delta_seconds / (86_400 * 7), RelativeUnit::Week)
+        } else if abs < 86_400 * 365 {
+            self.format(delta_seconds / (86_400 * 30), RelativeUnit::Month)
+        } else {
+            self.format(delta_seconds / (86_400 * 365), RelativeUnit::Year)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn datetime_formatting_across_locales() {
+        let dt = DateTimeParts::ymd_hms(2026, 12, 24, 15, 5, 9);
+        let zh = DateTimeFormatter::new(
+            &Locale::zh_cn(),
+            DateTimeFormatOptions::date_time(DateStyle::Full, TimeStyle::Short),
+        );
+        assert_eq!(zh.format(&dt), "2026年12月24日星期四 15:05");
+
+        let us = DateTimeFormatter::new(
+            &Locale::en_us(),
+            DateTimeFormatOptions::date_time(DateStyle::Medium, TimeStyle::Short),
+        );
+        assert_eq!(us.format(&dt), "Dec 24, 2026, 3:05 PM");
+
+        let de = DateTimeFormatter::new(
+            &Locale::parse("de-DE").unwrap(),
+            DateTimeFormatOptions::date(DateStyle::Long),
+        );
+        assert_eq!(de.format(&dt), "24. Dezember 2026");
+    }
+
+    #[test]
+    fn relative_time_auto_and_always() {
+        let en = RelativeTimeFormatter::new(&Locale::en_us(), RelativeTimeNumeric::Auto);
+        assert_eq!(en.format(-1, RelativeUnit::Day), "yesterday");
+        assert_eq!(en.format(1, RelativeUnit::Day), "tomorrow");
+        assert_eq!(en.format(-3, RelativeUnit::Minute), "3 minutes ago");
+        assert_eq!(en.format(1, RelativeUnit::Hour), "in 1 hour");
+
+        let en_always = RelativeTimeFormatter::new(&Locale::en_us(), RelativeTimeNumeric::Always);
+        assert_eq!(en_always.format(-1, RelativeUnit::Day), "1 day ago");
+
+        let zh = RelativeTimeFormatter::new(&Locale::zh_cn(), RelativeTimeNumeric::Auto);
+        assert_eq!(zh.format(-2, RelativeUnit::Day), "前天");
+        assert_eq!(zh.format(2, RelativeUnit::Day), "后天");
+        assert_eq!(zh.format_seconds(-180), "3分钟前");
+    }
+}

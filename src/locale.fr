@@ -1,0 +1,1051 @@
+//! BCP 47 / UTS #35 Unicode Locale Identifier parsing, canonicalization, likely subtags,
+//! text direction metadata, HTTP `Accept-Language` parsing, and distance-based locale negotiation.
+
+use std::{collections::BTreeMap, fmt};
+
+use crate::error::{Error, Result};
+
+/// Primary script reading direction for a [`Locale`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum TextDirection {
+    /// Left-to-right script (Latin, Han, Kana, Hangul, Cyrillic, Devanagari, etc.).
+    Ltr,
+    /// Right-to-left script (Arabic, Hebrew, Syriac, Thaana, etc.).
+    Rtl,
+}
+
+impl TextDirection {
+    /// Returns `true` when the direction is [`TextDirection::Rtl`].
+    #[inline]
+    pub const fn is_rtl(self) -> bool {
+        matches!(self, TextDirection::Rtl)
+    }
+
+    /// Returns `"ltr"` or `"rtl"`.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            TextDirection::Ltr => "ltr",
+            TextDirection::Rtl => "rtl",
+        }
+    }
+}
+
+/// Canonical BCP 47 / UTS #35 Unicode Locale Identifier.
+///
+/// Stores normalized `language` (lowercase, e.g. `"zh"`), optional `script` (Titlecase, e.g.
+/// `"Hans"`), optional `region` (UPPERCASE or 3-digit UN M.49, e.g. `"CN"`, `"419"`), optional
+/// `variants`, and Unicode `-u-` extension key-value pairs (such as `nu` for numbering system or
+/// `ca` for calendar).
+///
+/// # Examples
+/// ```fero
+/// use i18n::{Locale, TextDirection};
+///
+/// let tw = Locale::parse("zh_tw").unwrap();
+/// assert_eq!(tw.to_string(), "zh-TW");
+/// assert_eq!(tw.maximize().to_string(), "zh-Hant-TW");
+/// assert_eq!(tw.direction(), TextDirection::Ltr);
+///
+/// let ar = Locale::parse("ar-EG").unwrap();
+/// assert_eq!(ar.direction(), TextDirection::Rtl);
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Locale {
+    language: String,
+    script: Option<String>,
+    region: Option<String>,
+    variants: Vec<String>,
+    unicode_ext: BTreeMap<String, String>,
+}
+
+impl Default for Locale {
+    fn default() -> Locale {
+        Locale::en_us()
+    }
+}
+
+impl Locale {
+    /// Parses and canonicalizes a BCP 47 / POSIX locale tag (accepts `-` or `_` separators and
+    /// strips POSIX encoding/modifier suffixes such as `.UTF-8` or `@euro`).
+    pub fn parse(input: &str) -> Result<Locale> {
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            return Err(Error::InvalidLocale {
+                input: input.to_string(),
+                reason: "empty locale tag".to_string(),
+            });
+        }
+
+        // Strip POSIX encoding (`.UTF-8`) and modifier (`@euro`) suffixes if present.
+        let core = trimmed
+            .split('.')
+            .next()
+            .unwrap_or(trimmed)
+            .split('@')
+            .next()
+            .unwrap_or(trimmed);
+
+        if core.eq_ignore_ascii_case("c") || core.eq_ignore_ascii_case("posix") {
+            return Ok(Locale::en_us());
+        }
+
+        let parts: Vec<&str> = core
+            .split(|c: char| c == '-' || c == '_')
+            .filter(|s| !s.is_empty())
+            .collect();
+        if parts.is_empty() {
+            return Err(Error::InvalidLocale {
+                input: input.to_string(),
+                reason: "missing language subtag".to_string(),
+            });
+        }
+
+        let raw_lang = parts[0];
+        if !is_valid_language(raw_lang) {
+            return Err(Error::InvalidLocale {
+                input: input.to_string(),
+                reason: format!("invalid language subtag '{}'", raw_lang),
+            });
+        }
+        let language = canonicalize_deprecated_language(&raw_lang.to_ascii_lowercase());
+
+        let mut idx = 1usize;
+        let mut script: Option<String> = None;
+        let mut region: Option<String> = None;
+        let mut variants: Vec<String> = Vec::new();
+        let mut unicode_ext: BTreeMap<String, String> = BTreeMap::new();
+
+        // Optional Script: 4 ASCII letters
+        if idx < parts.len() && is_valid_script(parts[idx]) {
+            script = Some(to_titlecase_ascii(parts[idx]));
+            idx += 1;
+        }
+
+        // Optional Region: 2 ASCII letters or 3 ASCII digits
+        if idx < parts.len() && is_valid_region(parts[idx]) {
+            region = Some(parts[idx].to_ascii_uppercase());
+            idx += 1;
+        }
+
+        // Optional Variants and Extensions
+        while idx < parts.len() {
+            let sub = parts[idx];
+            if sub.len() == 1 && sub.chars().all(|c| c.is_ascii_alphanumeric()) {
+                let ext_tag = sub.to_ascii_lowercase();
+                idx += 1;
+                if ext_tag == "u" {
+                    // Parse Unicode `-u-` extension key-value pairs (2-char key + 3..8-char values)
+                    while idx < parts.len() {
+                        let tok = parts[idx];
+                        if tok.len() == 1 {
+                            break;
+                        }
+                        if tok.len() == 2 && tok.chars().all(|c| c.is_ascii_alphanumeric()) {
+                            let key = tok.to_ascii_lowercase();
+                            idx += 1;
+                            let mut vals: Vec<String> = Vec::new();
+                            while idx < parts.len() {
+                                let v = parts[idx];
+                                if v.len() <= 2 {
+                                    break;
+                                }
+                                if !v.chars().all(|c| c.is_ascii_alphanumeric()) {
+                                    return Err(Error::InvalidLocale {
+                                        input: input.to_string(),
+                                        reason: format!("invalid extension value '{}'", v),
+                                    });
+                                }
+                                vals.push(v.to_ascii_lowercase());
+                                idx += 1;
+                            }
+                            let joined = if vals.is_empty() {
+                                "true".to_string()
+                            } else {
+                                vals.join("-")
+                            };
+                            unicode_ext.insert(key, joined);
+                        } else {
+                            // Attribute before keys; skip cleanly
+                            idx += 1;
+                        }
+                    }
+                } else {
+                    // Skip other singleton extensions (`-t-`, `-x-`, etc.)
+                    while idx < parts.len() && parts[idx].len() > 1 {
+                        idx += 1;
+                    }
+                }
+            } else if is_valid_variant(sub) {
+                variants.push(sub.to_ascii_lowercase());
+                idx += 1;
+            } else {
+                return Err(Error::InvalidLocale {
+                    input: input.to_string(),
+                    reason: format!("unexpected subtag '{}'", sub),
+                });
+            }
+        }
+        variants.sort();
+        variants.dedup();
+
+        Ok(Locale {
+            language,
+            script,
+            region,
+            variants,
+            unicode_ext,
+        })
+    }
+
+    /// Creates a [`Locale`] from explicit subtags.
+    pub fn from_parts(
+        language: &str,
+        script: Option<&str>,
+        region: Option<&str>,
+    ) -> Result<Locale> {
+        let mut tag = language.to_string();
+        if let Some(s) = script {
+            tag.push('-');
+            tag.push_str(s);
+        }
+        if let Some(r) = region {
+            tag.push('-');
+            tag.push_str(r);
+        }
+        Locale::parse(&tag)
+    }
+
+    /// Shorthand for `en-US`.
+    pub fn en_us() -> Locale {
+        Locale {
+            language: "en".to_string(),
+            script: None,
+            region: Some("US".to_string()),
+            variants: Vec::new(),
+            unicode_ext: BTreeMap::new(),
+        }
+    }
+
+    /// Shorthand for `en-GB`.
+    pub fn en_gb() -> Locale {
+        Locale {
+            language: "en".to_string(),
+            script: None,
+            region: Some("GB".to_string()),
+            variants: Vec::new(),
+            unicode_ext: BTreeMap::new(),
+        }
+    }
+
+    /// Shorthand for `zh-Hans-CN`.
+    pub fn zh_cn() -> Locale {
+        Locale {
+            language: "zh".to_string(),
+            script: Some("Hans".to_string()),
+            region: Some("CN".to_string()),
+            variants: Vec::new(),
+            unicode_ext: BTreeMap::new(),
+        }
+    }
+
+    /// Shorthand for `zh-Hant-TW`.
+    pub fn zh_tw() -> Locale {
+        Locale {
+            language: "zh".to_string(),
+            script: Some("Hant".to_string()),
+            region: Some("TW".to_string()),
+            variants: Vec::new(),
+            unicode_ext: BTreeMap::new(),
+        }
+    }
+
+    /// Shorthand for `ja-JP`.
+    pub fn ja_jp() -> Locale {
+        Locale {
+            language: "ja".to_string(),
+            script: None,
+            region: Some("JP".to_string()),
+            variants: Vec::new(),
+            unicode_ext: BTreeMap::new(),
+        }
+    }
+
+    /// Shorthand for `ko-KR`.
+    pub fn ko_kr() -> Locale {
+        Locale {
+            language: "ko".to_string(),
+            script: None,
+            region: Some("KR".to_string()),
+            variants: Vec::new(),
+            unicode_ext: BTreeMap::new(),
+        }
+    }
+
+    /// Returns the primary ISO 639 language subtag (lowercase, e.g. `"en"`, `"zh"`).
+    #[inline]
+    pub fn language(&self) -> &str {
+        &self.language
+    }
+
+    /// Returns the explicit ISO 15924 script subtag if present (Titlecase, e.g. `"Hans"`).
+    #[inline]
+    pub fn script(&self) -> Option<&str> {
+        self.script.as_deref()
+    }
+
+    /// Returns the explicit ISO 3166-1 / UN M.49 region subtag if present (e.g. `"CN"`, `"419"`).
+    #[inline]
+    pub fn region(&self) -> Option<&str> {
+        self.region.as_deref()
+    }
+
+    /// Returns normalized variant subtags.
+    #[inline]
+    pub fn variants(&self) -> &[String] {
+        &self.variants
+    }
+
+    /// Looks up a Unicode `-u-` extension value by its 2-letter key (e.g. `"nu"`, `"ca"`, `"hc"`).
+    #[inline]
+    pub fn unicode_extension(&self, key: &str) -> Option<&str> {
+        self.unicode_ext.get(key).map(String::as_str)
+    }
+
+    /// Returns a new [`Locale`] with Unicode `-u-` extension `key = value` set.
+    pub fn with_extension(&self, key: &str, value: &str) -> Locale {
+        let mut out = self.clone();
+        out.unicode_ext
+            .insert(key.to_ascii_lowercase(), value.to_ascii_lowercase());
+        out
+    }
+
+    /// Returns the locale stripped of Unicode extensions and variants (useful as lookup key).
+    pub fn base(&self) -> Locale {
+        Locale {
+            language: self.language.clone(),
+            script: self.script.clone(),
+            region: self.region.clone(),
+            variants: Vec::new(),
+            unicode_ext: BTreeMap::new(),
+        }
+    }
+
+    /// Applies UTS #35 Likely Subtags (`Add Likely Subtags`) to infer missing script and region.
+    ///
+    /// For example, `zh-TW` maximizes to `zh-Hant-TW`, `zh-CN` to `zh-Hans-CN`, `en` to
+    /// `en-Latn-US`, and `sr-ME` to `sr-Latn-ME`.
+    pub fn maximize(&self) -> Locale {
+        let (def_script, def_region) = likely_subtags(
+            &self.language,
+            self.script.as_deref(),
+            self.region.as_deref(),
+        );
+        Locale {
+            language: self.language.clone(),
+            script: Some(
+                self.script
+                    .clone()
+                    .unwrap_or_else(|| def_script.to_string()),
+            ),
+            region: Some(
+                self.region
+                    .clone()
+                    .unwrap_or_else(|| def_region.to_string()),
+            ),
+            variants: self.variants.clone(),
+            unicode_ext: self.unicode_ext.clone(),
+        }
+    }
+
+    /// Removes redundant script/region subtags that [`Locale::maximize`] would reconstruct.
+    ///
+    /// For example, `en-Latn-US` minimizes to `en`, while `zh-Hant-TW` minimizes to `zh-TW`.
+    pub fn minimize(&self) -> Locale {
+        let max = self.maximize();
+        // Try language alone
+        let lang_only = Locale {
+            language: max.language.clone(),
+            script: None,
+            region: None,
+            variants: self.variants.clone(),
+            unicode_ext: self.unicode_ext.clone(),
+        };
+        if lang_only.maximize().base() == max.base() {
+            return lang_only;
+        }
+        // Try language + region
+        let lang_reg = Locale {
+            language: max.language.clone(),
+            script: None,
+            region: max.region.clone(),
+            variants: self.variants.clone(),
+            unicode_ext: self.unicode_ext.clone(),
+        };
+        if lang_reg.maximize().base() == max.base() {
+            return lang_reg;
+        }
+        // Try language + script
+        let lang_scr = Locale {
+            language: max.language.clone(),
+            script: max.script.clone(),
+            region: None,
+            variants: self.variants.clone(),
+            unicode_ext: self.unicode_ext.clone(),
+        };
+        if lang_scr.maximize().base() == max.base() {
+            return lang_scr;
+        }
+        max
+    }
+
+    /// Returns the effective script subtag (explicit or inferred via [`Locale::maximize`]).
+    pub fn effective_script(&self) -> String {
+        if let Some(ref s) = self.script {
+            return s.clone();
+        }
+        let (s, _) = likely_subtags(&self.language, None, self.region.as_deref());
+        s.to_string()
+    }
+
+    /// Returns the effective region subtag (explicit or inferred via [`Locale::maximize`]).
+    pub fn effective_region(&self) -> String {
+        if let Some(ref r) = self.region {
+            return r.clone();
+        }
+        let (_, r) = likely_subtags(&self.language, self.script.as_deref(), None);
+        r.to_string()
+    }
+
+    /// Returns the primary writing direction ([`TextDirection::Ltr`] or [`TextDirection::Rtl`]).
+    pub fn direction(&self) -> TextDirection {
+        let scr = self.effective_script();
+        match scr.as_str() {
+            "Arab" | "Hebr" | "Syrc" | "Thaa" | "Nkoo" | "Adlm" | "Samr" | "Mand" => {
+                TextDirection::Rtl
+            }
+            _ => TextDirection::Ltr,
+        }
+    }
+
+    /// Builds a CLDR-aligned fallback chain ordered from most specific to most general.
+    ///
+    /// Handles non-trivial parent chains such as `zh-Hant-HK -> zh-Hant-TW -> zh-Hant`,
+    /// `en-AU -> en-GB -> en`, and `es-MX -> es-419 -> es`.
+    pub fn fallback_chain(&self) -> Vec<Locale> {
+        let mut chain: Vec<Locale> = Vec::new();
+        let push_unique = |list: &mut Vec<Locale>, loc: Locale| {
+            if !list.contains(&loc) {
+                list.push(loc);
+            }
+        };
+
+        let base = self.base();
+        let max = base.maximize();
+        let eff_script = max.script.as_deref().unwrap_or("Latn");
+        let eff_region = base.region.as_deref();
+
+        push_unique(&mut chain, base.clone());
+
+        // Include both script-explicit and script-elided language-region variants so `zh-Hans-CN`
+        // matches `zh-CN.ftl` and `zh-CN` matches `zh-Hans-CN`.
+        if base.script.is_none() && eff_region.is_some() {
+            push_unique(
+                &mut chain,
+                Locale {
+                    language: base.language.clone(),
+                    script: Some(eff_script.to_string()),
+                    region: base.region.clone(),
+                    variants: Vec::new(),
+                    unicode_ext: BTreeMap::new(),
+                },
+            );
+        } else if base.script.is_some() && eff_region.is_some() {
+            push_unique(
+                &mut chain,
+                Locale {
+                    language: base.language.clone(),
+                    script: None,
+                    region: base.region.clone(),
+                    variants: Vec::new(),
+                    unicode_ext: BTreeMap::new(),
+                },
+            );
+        }
+
+        // Special CLDR parent-locale hops
+        if base.language == "zh" && eff_script == "Hant" {
+            if eff_region == Some("HK") || eff_region == Some("MO") {
+                push_unique(&mut chain, Locale::zh_tw());
+                push_unique(
+                    &mut chain,
+                    Locale {
+                        language: "zh".to_string(),
+                        script: None,
+                        region: Some("TW".to_string()),
+                        variants: Vec::new(),
+                        unicode_ext: BTreeMap::new(),
+                    },
+                );
+            }
+            push_unique(
+                &mut chain,
+                Locale {
+                    language: "zh".to_string(),
+                    script: Some("Hant".to_string()),
+                    region: None,
+                    variants: Vec::new(),
+                    unicode_ext: BTreeMap::new(),
+                },
+            );
+            return chain;
+        }
+
+        if base.language == "zh" && eff_script == "Hans" {
+            if eff_region != Some("CN") {
+                push_unique(&mut chain, Locale::zh_cn());
+            }
+            push_unique(
+                &mut chain,
+                Locale {
+                    language: "zh".to_string(),
+                    script: Some("Hans".to_string()),
+                    region: None,
+                    variants: Vec::new(),
+                    unicode_ext: BTreeMap::new(),
+                },
+            );
+        }
+
+        if base.language == "en" {
+            if let Some(r) = eff_region {
+                if is_commonwealth_en_region(r) {
+                    push_unique(&mut chain, Locale::en_gb());
+                }
+            }
+        }
+
+        if base.language == "es" {
+            if let Some(r) = eff_region {
+                if is_latam_es_region(r) {
+                    push_unique(
+                        &mut chain,
+                        Locale {
+                            language: "es".to_string(),
+                            script: None,
+                            region: Some("419".to_string()),
+                            variants: Vec::new(),
+                            unicode_ext: BTreeMap::new(),
+                        },
+                    );
+                }
+            }
+        }
+
+        if base.script.is_some() {
+            push_unique(
+                &mut chain,
+                Locale {
+                    language: base.language.clone(),
+                    script: base.script.clone(),
+                    region: None,
+                    variants: Vec::new(),
+                    unicode_ext: BTreeMap::new(),
+                },
+            );
+        }
+
+        // Finally language-only fallback
+        push_unique(
+            &mut chain,
+            Locale {
+                language: base.language.clone(),
+                script: None,
+                region: None,
+                variants: Vec::new(),
+                unicode_ext: BTreeMap::new(),
+            },
+        );
+
+        chain
+    }
+}
+
+impl fmt::Display for Locale {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.language)?;
+        if let Some(ref s) = self.script {
+            f.write_str("-")?;
+            f.write_str(s)?;
+        }
+        if let Some(ref r) = self.region {
+            f.write_str("-")?;
+            f.write_str(r)?;
+        }
+        for v in self.variants.iter() {
+            f.write_str("-")?;
+            f.write_str(v)?;
+        }
+        if !self.unicode_ext.is_empty() {
+            f.write_str("-u")?;
+            for (k, v) in self.unicode_ext.iter() {
+                f.write_str("-")?;
+                f.write_str(k)?;
+                if v != "true" {
+                    f.write_str("-")?;
+                    f.write_str(v)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "serde")]
+impl serde::Serialize for Locale {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_string())
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for Locale {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Locale, D::Error> {
+        let s = <String as serde::Deserialize<'de>>::deserialize(deserializer)?;
+        Locale::parse(&s).map_err(|e| serde::de::Error::custom(e.to_string()))
+    }
+}
+
+/// Parses an HTTP `Accept-Language` header (RFC 9110), sorting valid locales by descending quality
+/// factor (`q=0.0..=1.0`) while preserving relative order on ties.
+///
+/// # Examples
+/// ```fero
+/// use i18n::parse_accept_language;
+///
+/// let langs = parse_accept_language("en-US;q=0.7, zh-TW, zh-CN;q=0.9");
+/// assert_eq!(langs[0].to_string(), "zh-TW");
+/// assert_eq!(langs[1].to_string(), "zh-CN");
+/// assert_eq!(langs[2].to_string(), "en-US");
+/// ```
+pub fn parse_accept_language(header: &str) -> Vec<Locale> {
+    let mut entries: Vec<(u32, usize, Locale)> = Vec::new();
+    for (idx, part) in header.split(',').enumerate() {
+        let trimmed = part.trim();
+        if trimmed.is_empty() || trimmed == "*" {
+            continue;
+        }
+        let mut segs = trimmed.split(';');
+        let tag = segs.next().unwrap_or("").trim();
+        let mut q: f32 = 1.0;
+        for param in segs {
+            let p = param.trim();
+            if let Some(val) = p.strip_prefix("q=").or_else(|| p.strip_prefix("Q=")) {
+                if let Ok(parsed) = val.trim().parse::<f32>() {
+                    q = parsed.clamp(0.0, 1.0);
+                }
+            }
+        }
+        if q <= 0.0 {
+            continue;
+        }
+        if let Ok(loc) = Locale::parse(tag) {
+            let q_score = (q * 1000.0).round() as u32;
+            entries.push((q_score, idx, loc));
+        }
+    }
+    entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mut out = Vec::with_capacity(entries.len());
+    for (_, _, loc) in entries {
+        if !out.contains(&loc) {
+            out.push(loc);
+        }
+    }
+    out
+}
+
+/// Detects the current environment's locale from standard environment variables (`LC_ALL`,
+/// `LC_MESSAGES`, `LANG`), falling back to `en-US`.
+pub fn system_locale() -> Locale {
+    for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        if let Ok(val) = std::env::var(var) {
+            if let Ok(loc) = Locale::parse(&val) {
+                return loc;
+            }
+        }
+    }
+    Locale::en_us()
+}
+
+/// Distance-based CLDR locale negotiator selecting the closest available locales for a user's
+/// preferences.
+pub struct LocaleNegotiator;
+
+impl LocaleNegotiator {
+    /// Computes a CLDR-style matching distance between a `requested` locale and a `candidate`
+    /// available locale (`0` = exact match, `<= 10` = close regional variant, `50` = script
+    /// difference, `100` = unrelated languages).
+    pub fn distance(requested: &Locale, candidate: &Locale) -> u32 {
+        let req_max = requested.maximize();
+        let cand_max = candidate.maximize();
+
+        if req_max.language != cand_max.language {
+            // Closely mutually intelligible language fallbacks (e.g. nb <-> no)
+            let pair = (req_max.language.as_str(), cand_max.language.as_str());
+            if matches!(
+                pair,
+                ("nb", "no") | ("no", "nb") | ("hr", "sr") | ("bs", "hr")
+            ) {
+                return 25;
+            }
+            return 100;
+        }
+
+        if req_max.script != cand_max.script {
+            // Traditional vs Simplified Chinese or Cyrillic vs Latin Serbian
+            return 50;
+        }
+
+        if req_max.region == cand_max.region {
+            return 0;
+        }
+
+        // Same language + same script, different region
+        let req_r = req_max.region.as_deref().unwrap_or("");
+        let cand_r = cand_max.region.as_deref().unwrap_or("");
+
+        if req_max.language == "en" {
+            let req_cw = req_r == "GB" || is_commonwealth_en_region(req_r);
+            let cand_cw = cand_r == "GB" || is_commonwealth_en_region(cand_r);
+            if req_cw == cand_cw {
+                return 3;
+            }
+            return 5;
+        }
+        if req_max.language == "es" {
+            let req_la = req_r == "419" || is_latam_es_region(req_r);
+            let cand_la = cand_r == "419" || is_latam_es_region(cand_r);
+            if req_la == cand_la {
+                return 3;
+            }
+            return 5;
+        }
+        if req_max.language == "zh" && req_max.script.as_deref() == Some("Hant") {
+            return 4;
+        }
+
+        // Prefer generic language-only candidate slightly over an unrelated region
+        if candidate.region.is_none() {
+            return 4;
+        }
+        8
+    }
+
+    /// Negotiates an ordered list of supported locales matching `requested` against `available`,
+    /// always ending with `default_locale` as the final fallback.
+    pub fn negotiate(
+        requested: &[Locale],
+        available: &[Locale],
+        default_locale: &Locale,
+    ) -> Vec<Locale> {
+        let mut result: Vec<Locale> = Vec::new();
+        for req in requested.iter() {
+            let mut best: Option<(u32, &Locale)> = None;
+            for cand in available.iter() {
+                let d = LocaleNegotiator::distance(req, cand);
+                if d < 50 {
+                    let take = match best {
+                        None => true,
+                        Some((bd, _)) => d < bd,
+                    };
+                    if take {
+                        best = Some((d, cand));
+                    }
+                }
+            }
+            if let Some((_, matched)) = best {
+                if !result.contains(matched) {
+                    result.push(matched.clone());
+                }
+            }
+        }
+        if !result.contains(default_locale) {
+            result.push(default_locale.clone());
+        }
+        result
+    }
+
+    /// Returns the single best matching locale from `available`, or `default_locale` if none
+    /// matches closely.
+    pub fn best_match(
+        requested: &[Locale],
+        available: &[Locale],
+        default_locale: &Locale,
+    ) -> Locale {
+        let list = LocaleNegotiator::negotiate(requested, available, default_locale);
+        list.into_iter()
+            .next()
+            .unwrap_or_else(|| default_locale.clone())
+    }
+}
+
+fn is_valid_language(s: &str) -> bool {
+    let len = s.len();
+    (2..=3).contains(&len) && s.chars().all(|c| c.is_ascii_alphabetic())
+}
+
+fn is_valid_script(s: &str) -> bool {
+    s.len() == 4 && s.chars().all(|c| c.is_ascii_alphabetic())
+}
+
+fn is_valid_region(s: &str) -> bool {
+    (s.len() == 2 && s.chars().all(|c| c.is_ascii_alphabetic()))
+        || (s.len() == 3 && s.chars().all(|c| c.is_ascii_digit()))
+}
+
+fn is_valid_variant(s: &str) -> bool {
+    let len = s.len();
+    let all_alnum = s.chars().all(|c| c.is_ascii_alphanumeric());
+    if !all_alnum {
+        return false;
+    }
+    if (5..=8).contains(&len) {
+        return true;
+    }
+    len == 4 && s.chars().next().is_some_and(|c| c.is_ascii_digit())
+}
+
+fn to_titlecase_ascii(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for (i, ch) in s.chars().enumerate() {
+        if i == 0 {
+            out.push(ch.to_ascii_uppercase());
+        } else {
+            out.push(ch.to_ascii_lowercase());
+        }
+    }
+    out
+}
+
+fn canonicalize_deprecated_language(lang: &str) -> String {
+    match lang {
+        "iw" => "he".to_string(),
+        "in" => "id".to_string(),
+        "ji" => "yi".to_string(),
+        "mo" => "ro".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn is_commonwealth_en_region(r: &str) -> bool {
+    matches!(
+        r,
+        "AU" | "NZ" | "IN" | "SG" | "HK" | "IE" | "ZA" | "MY" | "PK" | "NG" | "KE" | "GH" | "GB"
+    )
+}
+
+fn is_latam_es_region(r: &str) -> bool {
+    matches!(
+        r,
+        "MX" | "AR"
+            | "CO"
+            | "CL"
+            | "PE"
+            | "VE"
+            | "EC"
+            | "GT"
+            | "CU"
+            | "BO"
+            | "DO"
+            | "HN"
+            | "PY"
+            | "SV"
+            | "NI"
+            | "CR"
+            | "PA"
+            | "UY"
+            | "PR"
+    )
+}
+
+/// UTS #35 Likely Subtags lookup returning `(default_script, default_region)`.
+fn likely_subtags(
+    lang: &str,
+    script: Option<&str>,
+    region: Option<&str>,
+) -> (&'static str, &'static str) {
+    // Language + Region overrides
+    match (lang, region) {
+        ("zh", Some("TW")) => return ("Hant", "TW"),
+        ("zh", Some("HK")) => return ("Hant", "HK"),
+        ("zh", Some("MO")) => return ("Hant", "MO"),
+        ("zh", Some("SG")) => return ("Hans", "SG"),
+        ("zh", Some("MY")) => return ("Hans", "MY"),
+        ("sr", Some("ME")) => return ("Latn", "ME"),
+        ("pa", Some("PK")) => return ("Arab", "PK"),
+        ("uz", Some("AF")) => return ("Arab", "AF"),
+        ("az", Some("IR")) => return ("Arab", "IR"),
+        ("mn", Some("CN")) => return ("Mong", "CN"),
+        _ => {}
+    }
+
+    // Language + Script overrides
+    match (lang, script) {
+        ("zh", Some("Hant")) => return ("Hant", "TW"),
+        ("zh", Some("Hans")) => return ("Hans", "CN"),
+        ("sr", Some("Latn")) => return ("Latn", "RS"),
+        ("sr", Some("Cyrl")) => return ("Cyrl", "RS"),
+        ("pa", Some("Arab")) => return ("Arab", "PK"),
+        _ => {}
+    }
+
+    // Language defaults
+    match lang {
+        "zh" => ("Hans", "CN"),
+        "en" => ("Latn", "US"),
+        "ja" => ("Jpan", "JP"),
+        "ko" => ("Kore", "KR"),
+        "fr" => ("Latn", "FR"),
+        "de" => ("Latn", "DE"),
+        "es" => ("Latn", "ES"),
+        "pt" => ("Latn", "BR"),
+        "it" => ("Latn", "IT"),
+        "nl" => ("Latn", "NL"),
+        "sv" => ("Latn", "SE"),
+        "da" => ("Latn", "DK"),
+        "nb" | "no" | "nn" => ("Latn", "NO"),
+        "fi" => ("Latn", "FI"),
+        "pl" => ("Latn", "PL"),
+        "cs" => ("Latn", "CZ"),
+        "sk" => ("Latn", "SK"),
+        "hu" => ("Latn", "HU"),
+        "ro" => ("Latn", "RO"),
+        "tr" => ("Latn", "TR"),
+        "vi" => ("Latn", "VN"),
+        "id" => ("Latn", "ID"),
+        "ms" => ("Latn", "MY"),
+        "ca" => ("Latn", "ES"),
+        "hr" => ("Latn", "HR"),
+        "sl" => ("Latn", "SI"),
+        "lt" => ("Latn", "LT"),
+        "lv" => ("Latn", "LV"),
+        "et" => ("Latn", "EE"),
+        "ga" => ("Latn", "IE"),
+        "cy" => ("Latn", "GB"),
+        "ru" => ("Cyrl", "RU"),
+        "uk" => ("Cyrl", "UA"),
+        "be" => ("Cyrl", "BY"),
+        "bg" => ("Cyrl", "BG"),
+        "sr" => ("Cyrl", "RS"),
+        "mk" => ("Cyrl", "MK"),
+        "kk" => ("Cyrl", "KZ"),
+        "el" => ("Grek", "GR"),
+        "ar" => ("Arab", "EG"),
+        "fa" => ("Arab", "IR"),
+        "ur" => ("Arab", "PK"),
+        "ps" => ("Arab", "AF"),
+        "ug" => ("Arab", "CN"),
+        "he" => ("Hebr", "IL"),
+        "yi" => ("Hebr", "001"),
+        "hi" => ("Deva", "IN"),
+        "mr" => ("Deva", "IN"),
+        "ne" => ("Deva", "NP"),
+        "bn" => ("Beng", "BD"),
+        "pa" => ("Guru", "IN"),
+        "gu" => ("Gujr", "IN"),
+        "ta" => ("Taml", "IN"),
+        "te" => ("Telu", "IN"),
+        "kn" => ("Knda", "IN"),
+        "ml" => ("Mlym", "IN"),
+        "th" => ("Thai", "TH"),
+        "lo" => ("Laoo", "LA"),
+        "my" => ("Mymr", "MM"),
+        "km" => ("Khmr", "KH"),
+        "ka" => ("Geor", "GE"),
+        "hy" => ("Armn", "AM"),
+        "am" => ("Ethi", "ET"),
+        _ => ("Latn", "US"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_canonicalize_and_extensions() {
+        let loc = Locale::parse("zh_hans_cn-u-nu-latn-ca-gregory").unwrap();
+        assert_eq!(loc.language(), "zh");
+        assert_eq!(loc.script(), Some("Hans"));
+        assert_eq!(loc.region(), Some("CN"));
+        assert_eq!(loc.unicode_extension("nu"), Some("latn"));
+        assert_eq!(loc.unicode_extension("ca"), Some("gregory"));
+        assert_eq!(loc.to_string(), "zh-Hans-CN-u-ca-gregory-nu-latn");
+
+        let posix = Locale::parse("de_DE.UTF-8@euro").unwrap();
+        assert_eq!(posix.to_string(), "de-DE");
+    }
+
+    #[test]
+    fn likely_subtags_and_direction() {
+        assert_eq!(
+            Locale::parse("zh-TW").unwrap().maximize().to_string(),
+            "zh-Hant-TW"
+        );
+        assert_eq!(
+            Locale::parse("zh-HK").unwrap().maximize().to_string(),
+            "zh-Hant-HK"
+        );
+        assert_eq!(
+            Locale::parse("zh-CN").unwrap().maximize().to_string(),
+            "zh-Hans-CN"
+        );
+        assert_eq!(
+            Locale::parse("en-Latn-US").unwrap().minimize().to_string(),
+            "en"
+        );
+        assert_eq!(
+            Locale::parse("zh-Hant-TW").unwrap().minimize().to_string(),
+            "zh-TW"
+        );
+
+        assert_eq!(Locale::parse("ar-SA").unwrap().direction(), TextDirection::Rtl);
+        assert_eq!(Locale::parse("he").unwrap().direction(), TextDirection::Rtl);
+        assert_eq!(Locale::parse("fa").unwrap().direction(), TextDirection::Rtl);
+        assert_eq!(Locale::parse("zh-CN").unwrap().direction(), TextDirection::Ltr);
+    }
+
+    #[test]
+    fn negotiator_prefers_closest_region_and_script() {
+        let avail = vec![
+            Locale::parse("en-US").unwrap(),
+            Locale::parse("en-GB").unwrap(),
+            Locale::parse("zh-Hans-CN").unwrap(),
+            Locale::parse("zh-Hant-TW").unwrap(),
+        ];
+
+        let req_au = vec![Locale::parse("en-AU").unwrap()];
+        assert_eq!(
+            LocaleNegotiator::best_match(&req_au, &avail, &Locale::en_us()).to_string(),
+            "en-GB"
+        );
+
+        let req_hk = vec![Locale::parse("zh-HK").unwrap()];
+        assert_eq!(
+            LocaleNegotiator::best_match(&req_hk, &avail, &Locale::en_us()).to_string(),
+            "zh-Hant-TW"
+        );
+
+        let header = parse_accept_language("fr-FR;q=0.5, zh-HK;q=0.9, en-US;q=0.8");
+        assert_eq!(header[0].to_string(), "zh-HK");
+        assert_eq!(
+            LocaleNegotiator::best_match(&header, &avail, &Locale::en_us()).to_string(),
+            "zh-Hant-TW"
+        );
+    }
+}

@@ -1,0 +1,156 @@
+//! Error and diagnostic types for the `i18n` crate.
+
+use std::fmt;
+
+/// Convenience result alias for fallible `i18n` operations.
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Errors returned by locale parsing, resource loading, and formatting operations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// A BCP 47 locale identifier could not be parsed.
+    InvalidLocale {
+        /// The raw input string.
+        input: String,
+        /// Human-readable reason for rejection.
+        reason: String,
+    },
+    /// A Fluent (`.ftl`) resource contained syntax errors when strict parsing was requested.
+    ParseError {
+        /// 1-based line number where the error occurred.
+        line: usize,
+        /// 1-based column number where the error occurred.
+        column: usize,
+        /// Description of the syntax error.
+        message: String,
+    },
+    /// A requested message key was not found in the active locale or any fallback locale.
+    MissingMessage {
+        /// Missing message identifier.
+        id: String,
+    },
+    /// A requested attribute was not found on an existing message.
+    MissingAttribute {
+        /// Message identifier.
+        id: String,
+        /// Missing attribute name.
+        attribute: String,
+    },
+    /// A JSON, TOML, or structured translation file could not be decoded.
+    InvalidResource {
+        /// Format name (e.g. `"json"`, `"toml"`, `"ftl"`).
+        format: String,
+        /// Reason for failure.
+        message: String,
+    },
+    /// Filesystem I/O failed while reading translation resources.
+    Io {
+        /// Target path if available.
+        path: String,
+        /// Underlying error description.
+        message: String,
+    },
+    /// Operation is not supported on the current target platform (e.g. filesystem loading on
+    /// `wasm32`).
+    UnsupportedPlatform {
+        /// Description of the unsupported operation.
+        message: String,
+    },
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::InvalidLocale { input, reason } => {
+                write!(f, "invalid locale '{}': {}", input, reason)
+            }
+            Error::ParseError {
+                line,
+                column,
+                message,
+            } => write!(f, "FTL parse error at {}:{}: {}", line, column, message),
+            Error::MissingMessage { id } => write!(f, "missing message '{}'", id),
+            Error::MissingAttribute { id, attribute } => {
+                write!(f, "missing attribute '{}.{}'", id, attribute)
+            }
+            Error::InvalidResource { format, message } => {
+                write!(f, "invalid {} resource: {}", format, message)
+            }
+            Error::Io { path, message } => {
+                if path.is_empty() {
+                    write!(f, "I/O error: {}", message)
+                } else {
+                    write!(f, "I/O error for '{}': {}", path, message)
+                }
+            }
+            Error::UnsupportedPlatform { message } => {
+                write!(f, "unsupported platform: {}", message)
+            }
+        }
+    }
+}
+
+/// Non-fatal diagnostic emitted during resilient Fluent parsing or message resolution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Diagnostic {
+    /// Category of the diagnostic.
+    pub kind: DiagnosticKind,
+    /// Human-readable description.
+    pub message: String,
+    /// Optional 1-based source line (present for parse diagnostics).
+    pub line: Option<usize>,
+    /// Optional 1-based source column (present for parse diagnostics).
+    pub column: Option<usize>,
+}
+
+/// Classification of a [`Diagnostic`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum DiagnosticKind {
+    /// Recoverable syntax error inside a Fluent resource.
+    ParseSyntax,
+    /// Referenced message key does not exist.
+    MissingMessage,
+    /// Referenced message attribute does not exist.
+    MissingAttribute,
+    /// Referenced term (`-term`) does not exist.
+    MissingTerm,
+    /// Referenced variable (`$var`) was not supplied in arguments.
+    MissingVariable,
+    /// Referenced function name is not registered.
+    UnknownFunction,
+    /// Cyclic reference detected between messages or terms.
+    CyclicReference,
+    /// Invalid argument passed to a built-in or custom function.
+    InvalidArgument,
+}
+
+impl Diagnostic {
+    /// Creates a runtime resolution diagnostic without source line/column.
+    pub fn runtime(kind: DiagnosticKind, message: impl Into<String>) -> Diagnostic {
+        Diagnostic {
+            kind,
+            message: message.into(),
+            line: None,
+            column: None,
+        }
+    }
+
+    /// Creates a parse diagnostic with 1-based source position.
+    pub fn parse(line: usize, column: usize, message: impl Into<String>) -> Diagnostic {
+        Diagnostic {
+            kind: DiagnosticKind::ParseSyntax,
+            message: message.into(),
+            line: Some(line),
+            column: Some(column),
+        }
+    }
+}
+
+impl fmt::Display for Diagnostic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match (self.line, self.column) {
+            (Some(l), Some(c)) => write!(f, "[{:?}] {}:{}: {}", self.kind, l, c, self.message),
+            _ => write!(f, "[{:?}] {}", self.kind, self.message),
+        }
+    }
+}

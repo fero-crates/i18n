@@ -1,0 +1,499 @@
+//! `ftlc` — Offline compiler, auditor, and inspector for Mozilla Fluent (`.ftl`) translation
+//! resources, producing compact checksummed `.ftlb` binary ASTs and optional embeddable Fero
+//! modules.
+//!
+//! # Installation
+//!
+//! ```sh
+//! fero install i18n
+//! ```
+//!
+//! # Usage
+//!
+//! ```sh
+//! # Compile all locales under locales/ into dist/*.ftlb and run translation audit against en-US
+//! ftlc compile locales/ -o dist/ --strict --audit en-US
+//!
+//! # Compile a single .ftl file
+//! ftlc compile locales/zh-CN.ftl -o dist/zh-CN.ftlb
+//!
+//! # Emit an embeddable Fero module (`pub const ..._FTLB: &[u8]` + `load_embedded`)
+//! ftlc compile locales/ -o dist/ --emit-fr src/embedded_i18n.fr
+//!
+//! # Audit .ftl / .ftlb translation directories in CI
+//! ftlc audit locales/ --base en-US
+//!
+//! # Verify checksum and inspect terms, messages, attributes, and variables in a .ftlb file
+//! ftlc inspect dist/zh-CN.ftlb
+//! ```
+//!
+//! # Options (`compile`)
+//! - `-o, --output <PATH>`: Output `.ftlb` file (single-file mode) or output directory (directory
+//!   mode, merging both `locales/<loc>.ftl` and `locales/<loc>/*.ftl`).
+//! - `--strict`: Fail with a non-zero exit code on any FTL syntax diagnostic.
+//! - `--audit <LOCALE>`: Run `Catalog::audit` against `<LOCALE>` and fail if issues are found.
+//! - `--emit-fr <FILE.fr>`: Generate a Fero source module containing compiled `.ftlb` byte slices
+//!   and a `load_embedded(&mut Catalog)` helper.
+
+use std::{
+    fmt::Write,
+    fs,
+    path::{Path, PathBuf},
+    process,
+};
+
+use i18n::{Catalog, FluentResource, Locale};
+
+const VERSION: &str = "0.1.0";
+
+fn print_usage() {
+    println!(
+        "ftlc {VERSION} — Fero Fluent (.ftl) binary compiler & translation auditor
+
+USAGE:
+    ftlc compile <INPUT> [-o <OUTPUT>] [--strict] [--audit <BASE>] [--emit-fr <FILE.fr>]
+    ftlc audit <DIR> --base <LOCALE>
+    ftlc inspect <FILE.ftlb>
+    ftlc --help | --version
+
+SUBCOMMANDS:
+    compile    Compile a single .ftl file or a directory of locales into compact .ftlb binaries.
+               Supports both `locales/zh-CN.ftl` and `locales/zh-CN/*.ftl` layouts.
+    audit      Audit all .ftl / .ftlb resources in <DIR> against --base <LOCALE> (CI-ready).
+    inspect    Verify header/checksum and list terms, messages, attributes, and variables in a .ftlb.
+
+OPTIONS (compile):
+    -o, --output <PATH>      Output .ftlb file (single-file mode) or output directory (dir mode)
+    --strict                 Fail with non-zero exit code on any FTL syntax diagnostic
+    --audit <LOCALE>         Run Catalog::audit against <LOCALE> and fail if issues are found
+    --emit-fr <FILE.fr>      Emit an embeddable Fero module containing compiled .ftlb byte arrays"
+    );
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 2 {
+        print_usage();
+        process::exit(1);
+    }
+
+    let sub = args[1].as_str();
+    let res = match sub {
+        "-h" | "--help" | "help" => {
+            print_usage();
+            Ok(())
+        }
+        "-V" | "--version" | "version" => {
+            println!("ftlc {}", VERSION);
+            Ok(())
+        }
+        "compile" => cmd_compile(&args[2..]),
+        "audit" => cmd_audit(&args[2..]),
+        "inspect" => cmd_inspect(&args[2..]),
+        other => Err(format!(
+            "unknown subcommand '{}' (run `ftlc --help` for usage)",
+            other
+        )),
+    };
+
+    if let Err(msg) = res {
+        eprintln!("ftlc: error: {}", msg);
+        process::exit(1);
+    }
+}
+
+fn cmd_compile(args: &[String]) -> Result<(), String> {
+    let mut input: Option<String> = None;
+    let mut output: Option<String> = None;
+    let mut strict = false;
+    let mut audit_base: Option<String> = None;
+    let mut emit_fr: Option<String> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-o" | "--output" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err("missing path after -o/--output".to_string());
+                }
+                output = Some(args[i].clone());
+            }
+            "--strict" => {
+                strict = true;
+            }
+            "--audit" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err("missing base locale after --audit".to_string());
+                }
+                audit_base = Some(args[i].clone());
+            }
+            "--emit-fr" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err("missing output path after --emit-fr".to_string());
+                }
+                emit_fr = Some(args[i].clone());
+            }
+            "-h" | "--help" => {
+                print_usage();
+                return Ok(());
+            }
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown option '{}'", flag));
+            }
+            pos => {
+                if input.is_some() {
+                    return Err(format!("unexpected extra argument '{}'", pos));
+                }
+                input = Some(pos.to_string());
+            }
+        }
+        i += 1;
+    }
+
+    let Some(in_str) = input else {
+        return Err("compile requires an <INPUT> file or directory".to_string());
+    };
+    let in_path = Path::new(&in_str);
+    if !in_path.exists() {
+        return Err(format!("input path '{}' does not exist", in_str));
+    }
+
+    if in_path.is_file() {
+        compile_single_file(in_path, output.as_deref(), strict, emit_fr.as_deref())
+    } else if in_path.is_dir() {
+        compile_directory(
+            in_path,
+            output.as_deref(),
+            strict,
+            audit_base.as_deref(),
+            emit_fr.as_deref(),
+        )
+    } else {
+        Err(format!("unsupported input path '{}'", in_str))
+    }
+}
+
+fn compile_single_file(
+    in_path: &Path,
+    output: Option<&str>,
+    strict: bool,
+    emit_fr: Option<&str>,
+) -> Result<(), String> {
+    let source = fs::read_to_string(in_path)
+        .map_err(|e| format!("failed to read '{}': {}", in_path.display(), e))?;
+    let resource = if strict {
+        FluentResource::parse_strict(&source).map_err(|e| e.to_string())?
+    } else {
+        let r = FluentResource::parse(&source);
+        for d in r.diagnostics() {
+            eprintln!("warning ({}): {}", in_path.display(), d);
+        }
+        r
+    };
+
+    let bytes = resource.to_bytes();
+    let out_path = output.map_or_else(|| in_path.with_extension("ftlb"), PathBuf::from);
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create dir '{}': {}", parent.display(), e))?;
+        }
+    }
+    fs::write(&out_path, &bytes)
+        .map_err(|e| format!("failed to write '{}': {}", out_path.display(), e))?;
+
+    println!(
+        "compiled {} -> {} ({} entries, {} B -> {} B)",
+        in_path.display(),
+        out_path.display(),
+        resource.entry_count(),
+        source.len(),
+        bytes.len()
+    );
+
+    if let Some(fr_path) = emit_fr {
+        let stem = in_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("en-US");
+        let loc = Locale::parse(stem).unwrap_or_else(|_| Locale::en_us());
+        write_embedded_fr(fr_path, &[(loc, bytes)])?;
+    }
+    Ok(())
+}
+
+fn compile_directory(
+    in_dir: &Path,
+    output: Option<&str>,
+    strict: bool,
+    audit_base: Option<&str>,
+    emit_fr: Option<&str>,
+) -> Result<(), String> {
+    let out_dir = PathBuf::from(output.unwrap_or("dist_locales"));
+    fs::create_dir_all(&out_dir)
+        .map_err(|e| format!("failed to create output dir '{}': {}", out_dir.display(), e))?;
+
+    let mut catalog = Catalog::new(Locale::en_us());
+    let mut raw_sizes: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+
+    let mut top_entries: Vec<PathBuf> = fs::read_dir(in_dir)
+        .map_err(|e| format!("failed to read dir '{}': {}", in_dir.display(), e))?
+        .filter_map(|e| e.ok().map(|x| x.path()))
+        .collect();
+    top_entries.sort();
+
+    for path in top_entries {
+        if path.is_dir() {
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let Ok(loc) = Locale::parse(name) else {
+                continue;
+            };
+            let mut sub_files: Vec<PathBuf> = fs::read_dir(&path)
+                .map_err(|e| format!("failed to read '{}': {}", path.display(), e))?
+                .filter_map(|e| e.ok().map(|x| x.path()))
+                .collect();
+            sub_files.sort();
+            for sf in sub_files {
+                if sf.is_file() && is_ftl(&sf) {
+                    ingest_ftl(&mut catalog, &mut raw_sizes, &loc, &sf, strict)?;
+                }
+            }
+        } else if path.is_file() && is_ftl(&path) {
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let Ok(loc) = Locale::parse(stem) else {
+                continue;
+            };
+            ingest_ftl(&mut catalog, &mut raw_sizes, &loc, &path, strict)?;
+        }
+    }
+
+    let locales = catalog.available_locales();
+    if locales.is_empty() {
+        return Err(format!("no .ftl files found in '{}'", in_dir.display()));
+    }
+
+    if let Some(base_str) = audit_base {
+        let base_loc = Locale::parse(base_str).map_err(|e| e.to_string())?;
+        let report = catalog.audit(&base_loc);
+        println!("{}", report);
+        if !report.is_clean() {
+            return Err(format!(
+                "translation audit failed with {} issue(s)",
+                report.len()
+            ));
+        }
+    }
+
+    let mut embedded: Vec<(Locale, Vec<u8>)> = Vec::with_capacity(locales.len());
+    for loc in locales {
+        let bytes = catalog.export_binary(&loc).map_err(|e| e.to_string())?;
+        let out_file = out_dir.join(format!("{}.ftlb", loc));
+        fs::write(&out_file, &bytes)
+            .map_err(|e| format!("failed to write '{}': {}", out_file.display(), e))?;
+        let raw_b = raw_sizes.get(&loc.base().to_string()).copied().unwrap_or(0);
+        let parsed = FluentResource::from_bytes(&bytes).map_err(|e| e.to_string())?;
+        println!(
+            "compiled {:<12} -> {} ({} entries, {} B -> {} B)",
+            loc.to_string(),
+            out_file.display(),
+            parsed.entry_count(),
+            raw_b,
+            bytes.len()
+        );
+        embedded.push((loc, bytes));
+    }
+
+    if let Some(fr_path) = emit_fr {
+        write_embedded_fr(fr_path, &embedded)?;
+    }
+    Ok(())
+}
+
+fn ingest_ftl(
+    catalog: &mut Catalog,
+    raw_sizes: &mut std::collections::HashMap<String, usize>,
+    loc: &Locale,
+    path: &Path,
+    strict: bool,
+) -> Result<(), String> {
+    let content = fs::read_to_string(path)
+        .map_err(|e| format!("failed to read '{}': {}", path.display(), e))?;
+    let key = loc.base().to_string();
+    let prev = raw_sizes.get(&key).copied().unwrap_or(0);
+    raw_sizes.insert(key, prev + content.len());
+    if strict {
+        catalog
+            .add_ftl_strict(loc.clone(), &content)
+            .map_err(|e| format!("{}: {}", path.display(), e))?;
+    } else {
+        let diags = catalog.add_ftl(loc.clone(), &content);
+        for d in diags {
+            eprintln!("warning ({}): {}", path.display(), d);
+        }
+    }
+    Ok(())
+}
+
+fn write_embedded_fr(path: &str, bundles: &[(Locale, Vec<u8>)]) -> Result<(), String> {
+    let mut out = String::new();
+    out.push_str("//! Auto-generated by `ftlc --emit-fr`. Do not edit manually.\n\n");
+    out.push_str("use i18n::{Catalog, Locale, Result};\n\n");
+    for (loc, bytes) in bundles.iter() {
+        let const_name = locale_to_const_name(loc);
+        let _ = writeln!(out, "/// Pre-compiled `.ftlb` binary for `{}`.", loc);
+        let _ = writeln!(out, "pub const {}_FTLB: &[u8] = &[", const_name);
+        for (idx, b) in bytes.iter().enumerate() {
+            if idx % 16 == 0 {
+                out.push_str("    ");
+            }
+            let _ = write!(out, "{:#04x},", b);
+            if idx % 16 == 15 || idx + 1 == bytes.len() {
+                out.push('\n');
+            } else {
+                out.push(' ');
+            }
+        }
+        out.push_str("];\n\n");
+    }
+
+    out.push_str("/// Loads all embedded pre-compiled `.ftlb` locales into `catalog`.\n");
+    out.push_str("pub fn load_embedded(catalog: &mut Catalog) -> Result<()> {\n");
+    for (loc, _) in bundles.iter() {
+        let const_name = locale_to_const_name(loc);
+        let _ = writeln!(
+            out,
+            "    let _ = catalog.add_binary(Locale::parse(\"{}\")?, {}_FTLB)?;",
+            loc, const_name
+        );
+    }
+    out.push_str("    Ok(())\n}\n");
+
+    let p = Path::new(path);
+    if let Some(parent) = p.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create dir '{}': {}", parent.display(), e))?;
+        }
+    }
+    fs::write(p, out).map_err(|e| format!("failed to write '{}': {}", path, e))?;
+    println!("emitted embedded Fero module -> {}", path);
+    Ok(())
+}
+
+fn locale_to_const_name(loc: &Locale) -> String {
+    loc.to_string()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn cmd_audit(args: &[String]) -> Result<(), String> {
+    let mut dir: Option<String> = None;
+    let mut base: Option<String> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--base" | "-b" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err("missing locale after --base".to_string());
+                }
+                base = Some(args[i].clone());
+            }
+            "-h" | "--help" => {
+                print_usage();
+                return Ok(());
+            }
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown option '{}'", flag));
+            }
+            pos => {
+                dir = Some(pos.to_string());
+            }
+        }
+        i += 1;
+    }
+
+    let Some(dir_path) = dir else {
+        return Err("audit requires a <DIR> path".to_string());
+    };
+    let Some(base_str) = base else {
+        return Err("audit requires --base <LOCALE>".to_string());
+    };
+    let base_loc = Locale::parse(&base_str).map_err(|e| e.to_string())?;
+
+    let mut catalog = Catalog::new(base_loc.clone());
+    let loaded = catalog.load_dir(&dir_path).map_err(|e| e.to_string())?;
+    println!(
+        "loaded {} resource file(s) across {} locale(s)",
+        loaded,
+        catalog.available_locales().len()
+    );
+    let report = catalog.audit(&base_loc);
+    println!("{}", report);
+    if report.is_clean() {
+        Ok(())
+    } else {
+        Err(format!("audit found {} issue(s)", report.len()))
+    }
+}
+
+fn cmd_inspect(args: &[String]) -> Result<(), String> {
+    let Some(path) = args.first() else {
+        return Err("inspect requires a <FILE.ftlb> path".to_string());
+    };
+    if path == "-h" || path == "--help" {
+        print_usage();
+        return Ok(());
+    }
+    let bytes = fs::read(path).map_err(|e| format!("failed to read '{}': {}", path, e))?;
+    let res = FluentResource::from_bytes(&bytes).map_err(|e| e.to_string())?;
+    let (msgs, terms) = res.inspect_summary();
+    println!(
+        "{}: valid FTLB v1 ({} bytes, {} messages, {} terms)",
+        path,
+        bytes.len(),
+        msgs.len(),
+        terms.len()
+    );
+    if !terms.is_empty() {
+        let formatted_terms: Vec<String> = terms.iter().map(|t| format!("-{}", t)).collect();
+        println!("  terms   : {}", formatted_terms.join(", "));
+    }
+    for (mid, attrs, vars) in msgs {
+        let mut details = Vec::new();
+        if !attrs.is_empty() {
+            let a_str: Vec<String> = attrs.iter().map(|a| format!(".{}", a)).collect();
+            details.push(format!("attrs=[{}]", a_str.join(", ")));
+        }
+        if !vars.is_empty() {
+            let v_str: Vec<String> = vars.iter().map(|v| format!("${}", v)).collect();
+            details.push(format!("vars=[{}]", v_str.join(", ")));
+        }
+        if details.is_empty() {
+            println!("  msg     : {}", mid);
+        } else {
+            println!("  msg     : {} ({})", mid, details.join("; "));
+        }
+    }
+    Ok(())
+}
+
+fn is_ftl(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("ftl"))
+}
