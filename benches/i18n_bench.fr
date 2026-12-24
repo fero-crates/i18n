@@ -25,7 +25,7 @@ fn bench_locale_parse_and_negotiate() {
         Locale::ja_jp(),
     ];
     for _ in 0..200 {
-        let req = parse_accept_language("zh-HK;q=0.9, en-AU;q=0.8, en-US;q=0.7");
+        let req = Locale::parse_accept_language("zh-HK;q=0.9, en-AU;q=0.8, en-US;q=0.7");
         let matched = LocaleNegotiator::best_match(&req, &avail, &Locale::en_us());
         assert_eq!(matched.language(), "zh");
     }

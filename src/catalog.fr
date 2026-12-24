@@ -14,8 +14,8 @@ use crate::{
         DateTimeParts, DisplayNameKind, DisplayNames, ListFormatter, NumberFormatOptions,
         NumberFormatter, RelativeTimeFormatter, RelativeTimeNumeric,
     },
-    locale::{Locale, LocaleNegotiator, TextDirection, parse_accept_language, system_locales},
-    pseudo::{PseudoConfig, pseudo_localize},
+    locale::{Locale, LocaleNegotiator, TextDirection},
+    pseudo::PseudoConfig,
 };
 
 /// Multi-locale internationalization catalog supporting both compiled-in (embedded) resources and
@@ -96,7 +96,7 @@ impl Catalog {
     /// Negotiates and activates the best matching loaded locale from an HTTP `Accept-Language`
     /// header, returning the selected [`Locale`].
     pub fn set_locale_from_accept_language(&mut self, header: &str) -> Locale {
-        let requested = parse_accept_language(header);
+        let requested = Locale::parse_accept_language(header);
         let available = self.available_locales();
         let chosen = LocaleNegotiator::best_match(&requested, &available, &self.default_locale);
         self.active_locale = chosen.clone();
@@ -107,7 +107,7 @@ impl Catalog {
     /// Linux/Unix `LANGUAGE`/`LC_*`, or browser `navigator.languages`) and negotiates the best
     /// matching loaded locale, returning the selected [`Locale`].
     pub fn set_system_locale(&mut self) -> Locale {
-        let preferred = system_locales();
+        let preferred = Locale::system_all();
         let available = self.available_locales();
         let chosen = LocaleNegotiator::best_match(&preferred, &available, &self.default_locale);
         self.active_locale = chosen.clone();
@@ -313,7 +313,7 @@ impl Catalog {
         for bundle in self.resolution_bundles() {
             let (maybe, diags) = bundle.format(id, args);
             if let Some(text) = maybe {
-                return (pseudo_localize(&text, &self.pseudo), diags);
+                return (self.pseudo.apply(&text), diags);
             }
         }
         (
@@ -331,7 +331,7 @@ impl Catalog {
         for bundle in self.resolution_bundles() {
             let (maybe, _) = bundle.format(id, args);
             if let Some(text) = maybe {
-                return Ok(pseudo_localize(&text, &self.pseudo));
+                return Ok(self.pseudo.apply(&text));
             }
         }
         Err(Error::MissingMessage { id: id.to_string() })
@@ -347,7 +347,7 @@ impl Catalog {
         for bundle in self.resolution_bundles() {
             let (maybe, diags) = bundle.format_attribute(id, attribute, args);
             if let Some(text) = maybe {
-                return (pseudo_localize(&text, &self.pseudo), diags);
+                return (self.pseudo.apply(&text), diags);
             }
         }
         let full = format!("{}.{}", id, attribute);
@@ -370,7 +370,7 @@ impl Catalog {
         for bundle in self.resolution_bundles() {
             let (maybe, _) = bundle.format_attribute(id, attribute, args);
             if let Some(text) = maybe {
-                return Ok(pseudo_localize(&text, &self.pseudo));
+                return Ok(self.pseudo.apply(&text));
             }
         }
         Err(Error::MissingAttribute {

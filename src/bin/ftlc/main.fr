@@ -44,7 +44,7 @@ use std::{
 
 use i18n::{Catalog, FluentResource, Locale};
 
-const VERSION: &str = "0.1.1";
+const VERSION: &str = "0.2.0";
 
 fn print_usage() {
     println!(

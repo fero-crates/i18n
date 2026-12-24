@@ -68,36 +68,37 @@ impl PseudoConfig {
             ..PseudoConfig::default()
         }
     }
-}
 
-/// Applies pseudo-localization transform `cfg` to `text`.
-///
-/// # Examples
-/// ```fero
-/// use i18n::{PseudoConfig, pseudo_localize};
-///
-/// let out = pseudo_localize("Settings", &PseudoConfig::accented());
-/// assert!(out.starts_with("[! "));
-/// assert!(out.ends_with(" !]"));
-/// assert!(out.chars().count() > "Settings".len());
-/// ```
-pub fn pseudo_localize(text: &str, cfg: &PseudoConfig) -> String {
-    match cfg.mode {
-        PseudoMode::Off => text.to_string(),
-        PseudoMode::Brackets => format!("[{}]", text),
-        PseudoMode::Mirrored => format!("\u{202E}{}\u{202C}", accent_transform(text)),
-        PseudoMode::Accented => {
-            let transformed = accent_transform(text);
-            let base_len = text.chars().count();
-            let extra_chars = ((base_len as f32) * cfg.expansion_ratio.max(0.0)).ceil() as usize;
-            let mut pad = String::new();
-            if extra_chars > 0 {
-                let pad_cycle = [' ', 'ẁ', 'ẋ', 'ỳ', 'ẑ', 'ø', 'å'];
-                for i in 0..extra_chars {
-                    pad.push(pad_cycle[i % pad_cycle.len()]);
+    /// Applies this pseudo-localization transform to `text`.
+    ///
+    /// # Examples
+    /// ```fero
+    /// use i18n::PseudoConfig;
+    ///
+    /// let out = PseudoConfig::accented().apply("Settings");
+    /// assert!(out.starts_with("[! "));
+    /// assert!(out.ends_with(" !]"));
+    /// assert!(out.chars().count() > "Settings".len());
+    /// ```
+    pub fn apply(&self, text: &str) -> String {
+        match self.mode {
+            PseudoMode::Off => text.to_string(),
+            PseudoMode::Brackets => format!("[{}]", text),
+            PseudoMode::Mirrored => format!("\u{202E}{}\u{202C}", accent_transform(text)),
+            PseudoMode::Accented => {
+                let transformed = accent_transform(text);
+                let base_len = text.chars().count();
+                let extra_chars =
+                    ((base_len as f32) * self.expansion_ratio.max(0.0)).ceil() as usize;
+                let mut pad = String::new();
+                if extra_chars > 0 {
+                    let pad_cycle = [' ', 'ẁ', 'ẋ', 'ỳ', 'ẑ', 'ø', 'å'];
+                    for i in 0..extra_chars {
+                        pad.push(pad_cycle[i % pad_cycle.len()]);
+                    }
                 }
+                format!("{}{}{}{}", self.prefix, transformed, pad, self.suffix)
             }
-            format!("{}{}{}{}", cfg.prefix, transformed, pad, cfg.suffix)
         }
     }
 }
@@ -189,18 +190,18 @@ mod tests {
 
     #[test]
     fn pseudo_modes_preserve_placeholders_and_expand() {
-        let off = pseudo_localize("Hello", &PseudoConfig::off());
+        let off = PseudoConfig::off().apply("Hello");
         assert_eq!(off, "Hello");
 
-        let br = pseudo_localize("Hello", &PseudoConfig::brackets());
+        let br = PseudoConfig::brackets().apply("Hello");
         assert_eq!(br, "[Hello]");
 
-        let acc = pseudo_localize("Hello {user}", &PseudoConfig::accented());
+        let acc = PseudoConfig::accented().apply("Hello {user}");
         assert!(acc.contains("{user}"));
         assert!(acc.starts_with("[! "));
         assert!(acc.ends_with(" !]"));
 
-        let rtl = pseudo_localize("Hello", &PseudoConfig::mirrored());
+        let rtl = PseudoConfig::mirrored().apply("Hello");
         assert!(rtl.starts_with('\u{202E}'));
         assert!(rtl.ends_with('\u{202C}'));
     }

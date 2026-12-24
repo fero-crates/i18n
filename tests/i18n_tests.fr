@@ -50,9 +50,9 @@ fn test_locale_parsing_negotiation_and_fallback_chains() {
     assert_eq!(cat.t("color"), "顏色");
 
     // Cross-platform OS locale detection returns at least one valid locale
-    let os_locales = system_locales();
+    let os_locales = Locale::system_all();
     assert!(!os_locales.is_empty());
-    assert_eq!(system_locale(), os_locales[0]);
+    assert_eq!(Locale::system(), os_locales[0]);
     let negotiated = cat.set_system_locale();
     assert!(!negotiated.language().is_empty());
 }
