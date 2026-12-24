@@ -84,6 +84,7 @@ mod format;
 mod locale;
 mod plural;
 mod pseudo;
+mod sys_locale;
 
 pub use audit::{AuditIssue, AuditIssueKind, AuditReport};
 pub use catalog::{Catalog, MessageBuilder};
@@ -100,7 +101,9 @@ pub use format::{
     NumberingSystem, RelativeTimeFormatter, RelativeTimeNumeric, RoundingMode, SignDisplay,
     TimeStyle,
 };
-pub use locale::{Locale, LocaleNegotiator, TextDirection, parse_accept_language, system_locale};
+pub use locale::{
+    Locale, LocaleNegotiator, TextDirection, parse_accept_language, system_locale, system_locales,
+};
 pub use plural::{PluralCategory, PluralOperands, PluralRuleType, PluralRules};
 pub use pseudo::{PseudoConfig, PseudoMode, pseudo_localize};
 
@@ -117,6 +120,6 @@ pub mod prelude {
         NumberSymbols, NumberingSystem, PluralCategory, PluralOperands, PluralRuleType,
         PluralRules, PseudoConfig, PseudoMode, RelativeTimeFormatter, RelativeTimeNumeric,
         RelativeUnit, Result, RoundingMode, SignDisplay, StaticDataProvider, TextDirection,
-        TimeStyle, parse_accept_language, pseudo_localize, system_locale,
+        TimeStyle, parse_accept_language, pseudo_localize, system_locale, system_locales,
     };
 }

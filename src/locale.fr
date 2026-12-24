@@ -669,17 +669,30 @@ pub fn parse_accept_language(header: &str) -> Vec<Locale> {
     out
 }
 
-/// Detects the current environment's locale from standard environment variables (`LC_ALL`,
-/// `LC_MESSAGES`, `LANG`), falling back to `en-US`.
+/// Detects the host OS's ordered list of preferred user locales (most preferred first), using
+/// native platform APIs with zero external dependencies:
+///
+/// - **macOS**: CoreFoundation `CFLocaleCopyPreferredLanguages` (works in both `.app` GUI bundles
+///   and terminals) with `LC_ALL` / `LANGUAGE` / `LANG` overrides.
+/// - **Windows**: Win32 `GetUserPreferredUILanguages` and `GetUserDefaultLocaleName` via
+///   `kernel32.dll`.
+/// - **Linux / Unix**: `LANGUAGE` (colon-separated priority list), `LC_ALL`, `LC_MESSAGES`, and
+///   `LANG`.
+/// - **Web (`js-wasm32`)**: Browser `navigator.languages` and `navigator.language`.
+///
+/// Always returns at least one [`Locale`], falling back to `en-US`.
+pub fn system_locales() -> Vec<Locale> {
+    crate::sys_locale::detect_system_locales()
+}
+
+/// Detects the host OS's primary preferred user locale, falling back to `en-US`.
+///
+/// See [`system_locales`] for platform-specific sources and full preference list detection.
 pub fn system_locale() -> Locale {
-    for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
-        if let Ok(val) = std::env::var(var) {
-            if let Ok(loc) = Locale::parse(&val) {
-                return loc;
-            }
-        }
-    }
-    Locale::en_us()
+    system_locales()
+        .into_iter()
+        .next()
+        .unwrap_or_else(Locale::en_us)
 }
 
 /// Distance-based CLDR locale negotiator selecting the closest available locales for a user's

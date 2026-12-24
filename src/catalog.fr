@@ -14,7 +14,7 @@ use crate::{
         DateTimeParts, DisplayNameKind, DisplayNames, ListFormatter, NumberFormatOptions,
         NumberFormatter, RelativeTimeFormatter, RelativeTimeNumeric,
     },
-    locale::{Locale, LocaleNegotiator, TextDirection, parse_accept_language, system_locale},
+    locale::{Locale, LocaleNegotiator, TextDirection, parse_accept_language, system_locales},
     pseudo::{PseudoConfig, pseudo_localize},
 };
 
@@ -103,12 +103,13 @@ impl Catalog {
         chosen
     }
 
-    /// Detects the host OS locale and negotiates the best matching loaded locale, returning the
-    /// selected [`Locale`].
+    /// Detects the host OS's preferred language list (macOS CoreFoundation, Windows Win32,
+    /// Linux/Unix `LANGUAGE`/`LC_*`, or browser `navigator.languages`) and negotiates the best
+    /// matching loaded locale, returning the selected [`Locale`].
     pub fn set_system_locale(&mut self) -> Locale {
-        let sys = system_locale();
+        let preferred = system_locales();
         let available = self.available_locales();
-        let chosen = LocaleNegotiator::best_match(&[sys], &available, &self.default_locale);
+        let chosen = LocaleNegotiator::best_match(&preferred, &available, &self.default_locale);
         self.active_locale = chosen.clone();
         chosen
     }
