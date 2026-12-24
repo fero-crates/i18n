@@ -5,7 +5,7 @@ description = "Full-featured internationalization (i18n) library for Fero with B
 license = "MIT"
 repository = "https://github.com/fero-crates/i18n"
 authors = ["Fero Contributors"]
-categories = ["internationalization", "localization", "text-processing"]
+categories = ["text-processing", "encoding", "command-line-utilities"]
 keywords = ["i18n", "l10n", "fluent", "locale", "cldr"]
 
 [dependencies]
