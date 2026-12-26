@@ -592,15 +592,22 @@ impl Locale {
             let mut segs = trimmed.split(';');
             let tag = segs.next().unwrap_or("").trim();
             let mut q: f32 = 1.0;
+            let mut valid_q = true;
             for param in segs {
                 let p = param.trim();
                 if let Some(val) = p.strip_prefix("q=").or_else(|| p.strip_prefix("Q=")) {
-                    if let Ok(parsed) = val.trim().parse::<f32>() {
-                        q = parsed.clamp(0.0, 1.0);
+                    match val.trim().parse::<f32>() {
+                        Ok(parsed) if parsed.is_finite() => {
+                            q = parsed.clamp(0.0, 1.0);
+                        }
+                        _ => {
+                            valid_q = false;
+                            break;
+                        }
                     }
                 }
             }
-            if q <= 0.0 {
+            if !valid_q || q <= 0.0 {
                 continue;
             }
             if let Ok(loc) = Locale::parse(tag) {
@@ -1061,5 +1068,14 @@ mod tests {
             LocaleNegotiator::best_match(&header, &avail, &Locale::en_us()).to_string(),
             "zh-Hant-TW"
         );
+    }
+
+    #[test]
+    fn accept_language_rejects_nan_infinite_zero_and_invalid_q() {
+        let parsed = Locale::parse_accept_language(
+            "fr-FR;q=NaN, de-DE;q=inf, es-ES;q=-inf, it-IT;q=0, pt-BR;q=abc, ja-JP;q=0.8, en-US",
+        );
+        let tags: Vec<String> = parsed.into_iter().map(|l| l.to_string()).collect();
+        assert_eq!(tags, vec!["en-US", "ja-JP"]);
     }
 }

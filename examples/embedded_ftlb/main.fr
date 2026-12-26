@@ -1,0 +1,62 @@
+//! Directory example showcasing a per-example `build.fr` generating typed message keys into
+//! `$OUT_DIR`, compile-time `.ftl` embedding with `include_str`, `.ftlb` binary compilation and
+//! checksummed decoding, and CI translation auditing.
+
+#[path = "$OUT_DIR/keys.fr"]
+mod keys;
+
+use i18n::prelude::*;
+
+const EN_US_FTL: &str = include_str("locales/en-US.ftl");
+const ZH_CN_FTL: &str = include_str("locales/zh-CN.ftl");
+
+fn main() {
+    // 1. Parse embedded `.ftl` resources and compile them into compact checksummed `.ftlb` buffers
+    let en_ftlb = FluentResource::parse_strict(EN_US_FTL)
+        .expect("valid en-US.ftl")
+        .to_bytes();
+    let zh_ftlb = FluentResource::parse_strict(ZH_CN_FTL)
+        .expect("valid zh-CN.ftl")
+        .to_bytes();
+
+    println!(
+        "Compiled .ftlb binaries: en-US ({} B -> {} B), zh-CN ({} B -> {} B)",
+        EN_US_FTL.len(),
+        en_ftlb.len(),
+        ZH_CN_FTL.len(),
+        zh_ftlb.len()
+    );
+
+    // 2. Load the pre-compiled `.ftlb` buffers into a Catalog (skipping FTL parsing at runtime)
+    let mut catalog = Catalog::new(Locale::en_us());
+    catalog
+        .add_binary(Locale::en_us(), &en_ftlb)
+        .expect("valid en-US.ftlb");
+    catalog
+        .add_binary(Locale::zh_cn(), &zh_ftlb)
+        .expect("valid zh-CN.ftlb");
+
+    let report = catalog.audit(&Locale::en_us());
+    assert!(report.is_clean(), "audit failed:\n{}", report);
+
+    // 3. Format messages using the compile-time generated key constants from `$OUT_DIR/keys.fr`
+    for header in ["en-US", "zh-CN, zh;q=0.9"] {
+        let loc = catalog.set_locale_from_accept_language(header);
+        println!("=== {} ===", loc);
+        println!(
+            "  {}",
+            catalog.msg(keys::MSG_WELCOME).arg("user", "Ada").format()
+        );
+        println!(
+            "  {}",
+            catalog.msg(keys::MSG_ITEMS).arg("count", 3).format()
+        );
+        println!(
+            "  {}",
+            catalog
+                .msg(keys::MSG_CHECKOUT)
+                .arg("amount", 49.9)
+                .format()
+        );
+    }
+}

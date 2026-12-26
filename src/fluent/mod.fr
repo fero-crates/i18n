@@ -5,7 +5,7 @@ mod binary;
 mod parser;
 mod resolver;
 
-use std::{collections::HashMap, rc::Rc};
+use std::{collections::HashMap, sync::Arc};
 
 use crate::{
     data::{LocaleDataProvider, StaticDataProvider},
@@ -22,7 +22,7 @@ use crate::{
 
 /// Signature for a custom Fluent function registered via [`FluentBundle::add_function`].
 pub type CustomFunction =
-    Rc<dyn Fn(&[FluentValue], &[(String, FluentValue)], &Locale) -> FluentValue>;
+    Arc<dyn Fn(&[FluentValue], &[(String, FluentValue)], &Locale) -> FluentValue + Send + Sync>;
 
 /// Typed runtime value passed into Fluent message arguments (`$var`) or returned by functions.
 #[derive(Clone, Debug, PartialEq)]
@@ -300,7 +300,7 @@ pub struct FluentBundle {
     pub(crate) messages: HashMap<String, Message>,
     pub(crate) terms: HashMap<String, Term>,
     pub(crate) functions: HashMap<String, CustomFunction>,
-    pub(crate) data_provider: Rc<dyn LocaleDataProvider>,
+    pub(crate) data_provider: Arc<dyn LocaleDataProvider + Send + Sync>,
     pub(crate) use_isolating: bool,
     pub(crate) parse_diagnostics: Vec<Diagnostic>,
 }
@@ -318,7 +318,7 @@ impl FluentBundle {
             messages: HashMap::new(),
             terms: HashMap::new(),
             functions: HashMap::new(),
-            data_provider: Rc::new(StaticDataProvider),
+            data_provider: Arc::new(StaticDataProvider),
             use_isolating: is_rtl,
             parse_diagnostics: Vec::new(),
         }
@@ -337,16 +337,19 @@ impl FluentBundle {
     }
 
     /// Replaces the [`LocaleDataProvider`] used by built-in formatting functions.
-    pub fn set_data_provider(&mut self, provider: Rc<dyn LocaleDataProvider>) {
+    pub fn set_data_provider(&mut self, provider: Arc<dyn LocaleDataProvider + Send + Sync>) {
         self.data_provider = provider;
     }
 
     /// Registers a custom Fluent function (e.g. `"UPPER"`, `"MASK"`) callable from `.ftl` files.
     pub fn add_function<F>(&mut self, name: impl Into<String>, func: F)
     where
-        F: Fn(&[FluentValue], &[(String, FluentValue)], &Locale) -> FluentValue + 'static,
+        F: Fn(&[FluentValue], &[(String, FluentValue)], &Locale) -> FluentValue
+            + Send
+            + Sync
+            + 'static,
     {
-        self.functions.insert(name.into(), Rc::new(func));
+        self.functions.insert(name.into(), Arc::new(func));
     }
 
     /// Merges all entries from `resource` into this bundle (later entries override earlier ones
@@ -365,25 +368,46 @@ impl FluentBundle {
         }
     }
 
-    /// Convenience helper adding a single literal key-value message (used by JSON/TOML loaders).
+    /// Convenience helper adding a single key-value message (used by JSON/TOML loaders).
+    ///
+    /// Values containing valid Fluent placeables (such as `{ $name }`) are parsed as Fluent
+    /// patterns; plain strings, multiline text without placeables, and values with unescaped
+    /// braces or non-Fluent syntax are stored verbatim as literal text.
     pub fn add_simple_message(&mut self, id: impl Into<String>, text: impl Into<String>) {
         let id_str = id.into();
-        let src = format!("{} = {}\n", id_str, text.into());
-        let res = FluentResource::parse(&src);
-        if res.diagnostics.is_empty() && !res.entries.is_empty() {
-            self.add_resource(res);
-        } else {
-            self.messages.insert(
-                id_str.clone(),
-                Message {
-                    id: id_str,
-                    value: Some(crate::fluent::ast::Pattern {
-                        elements: vec![crate::fluent::ast::PatternElement::Text(src)],
-                    }),
-                    attributes: Vec::new(),
-                },
-            );
+        let text_str = text.into();
+        if !text_str.is_empty() && text_str.contains('{') {
+            let mut src = String::from("msg =\n");
+            for line in text_str.split('\n') {
+                if line.trim_end_matches('\r').is_empty() {
+                    src.push('\n');
+                } else {
+                    src.push_str("    ");
+                    src.push_str(line);
+                    src.push('\n');
+                }
+            }
+            let res = FluentResource::parse(&src);
+            if res.diagnostics.is_empty() && res.entries.len() == 1 {
+                if let Some(Entry::Message(mut msg)) = res.entries.into_iter().next() {
+                    if msg.attributes.is_empty() && msg.value.is_some() {
+                        msg.id = id_str.clone();
+                        self.messages.insert(id_str, msg);
+                        return;
+                    }
+                }
+            }
         }
+        self.messages.insert(
+            id_str.clone(),
+            Message {
+                id: id_str,
+                value: Some(crate::fluent::ast::Pattern {
+                    elements: vec![crate::fluent::ast::PatternElement::Text(text_str)],
+                }),
+                attributes: Vec::new(),
+            },
+        );
     }
 
     /// Returns `true` if `id` exists as a message in this bundle.
@@ -579,5 +603,52 @@ msgs = { $n ->
         let (miss, d2) = b.format("need", &FluentArgs::new());
         assert_eq!(miss.as_deref(), Some("Hi {$who}"));
         assert_eq!(d2.len(), 1);
+    }
+
+    #[test]
+    fn simple_message_handles_special_chars_multiline_and_placeables() {
+        let mut b = FluentBundle::new(Locale::en_us());
+        b.add_simple_message("unclosed", "Use { carefully");
+        b.add_simple_message("multiline", "Line 1\nLine 2\nfoo = bar");
+        b.add_simple_message("empty", "");
+        b.add_simple_message("greeting", "Hello, { $user }!\nWelcome.");
+        b.add_simple_message("bad-dot", "Hello { $user }\n.not-an-attr");
+
+        let empty = FluentArgs::new();
+        assert_eq!(b.format("unclosed", &empty).0.as_deref(), Some("Use { carefully"));
+        assert_eq!(
+            b.format("multiline", &empty).0.as_deref(),
+            Some("Line 1\nLine 2\nfoo = bar")
+        );
+        assert!(!b.has_message("foo"));
+        assert_eq!(b.format("empty", &empty).0.as_deref(), Some(""));
+        assert_eq!(
+            b.format("greeting", &FluentArgs::new().with("user", "Ada"))
+                .0
+                .as_deref(),
+            Some("Hello, Ada!\nWelcome.")
+        );
+        assert_eq!(
+            b.format("bad-dot", &empty).0.as_deref(),
+            Some("Hello { $user }\n.not-an-attr")
+        );
+    }
+
+    #[test]
+    fn nested_parameterized_term_forwards_outer_local_args() {
+        let mut b = FluentBundle::new(Locale::en_us());
+        b.add_resource(FluentResource::parse(
+            r#"
+-inner = { $case ->
+    [genitive] of Fero
+   *[nominative] Fero
+}
+-outer = { -inner(case: $case) }
+phrase = Guide { -outer(case: "genitive") }
+"#,
+        ));
+        let (out, diags) = b.format("phrase", &FluentArgs::new());
+        assert_eq!(out.as_deref(), Some("Guide of Fero"));
+        assert!(diags.is_empty());
     }
 }

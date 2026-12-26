@@ -66,7 +66,10 @@ impl CollatorOptions {
 ///
 /// # Examples
 /// ```fero
-/// use i18n::{CollationSensitivity, Collator, CollatorOptions, Locale};
+/// use i18n::{
+///     Locale,
+///     format::{CollationSensitivity, Collator, CollatorOptions},
+/// };
 ///
 /// let col = Collator::with_options(
 ///     &Locale::en_us(),

@@ -6,12 +6,13 @@
 //! - **BCP 47 [`Locale`] & [`LocaleNegotiator`]**: Canonical parsing, Unicode `-u-` extensions, UTS
 //!   #35 likely subtags (`zh-TW` → `zh-Hant-TW`), writing direction (`Ltr` / `Rtl`), HTTP
 //!   `Accept-Language` negotiation, and CLDR fallback chains.
-//! - **CLDR [`PluralRules`]**: Exact UTS #35 operands (`n, i, v, w, f, t, e`) for cardinal,
+//! - **CLDR [`plural::PluralRules`]**: Exact UTS #35 operands (`n, i, v, w, f, t, e`) for cardinal,
 //!   ordinal, and range plural rules across global language families (English, Chinese, French,
 //!   Russian, Polish, Arabic, Hebrew, etc.).
-//! - **Locale-Aware Formatters**: [`NumberFormatter`] (decimal, percent, currency, compact, unit,
-//!   Indian 3+2 grouping, numbering systems), [`DateTimeFormatter`], [`RelativeTimeFormatter`],
-//!   [`ListFormatter`], [`DisplayNames`], and [`Collator`].
+//! - **Locale-Aware Formatters**: [`format::NumberFormatter`] (decimal, percent, currency, compact,
+//!   unit, Indian 3+2 grouping, numbering systems), [`format::DateTimeFormatter`],
+//!   [`format::RelativeTimeFormatter`], [`format::ListFormatter`], [`format::DisplayNames`], and
+//!   [`format::Collator`].
 //! - **Mozilla Fluent (`.ftl`) Engine**: Multi-dimensional select expressions, reusable terms with
 //!   grammatical attributes (`-brand.gender`), UI message attributes (`.tooltip`), built-in and
 //!   custom functions, BiDi isolation, and graceful error recovery.
@@ -22,7 +23,23 @@
 //!   directories via [`Catalog::load_dir`] / [`Catalog::reload_dir`], or layer external mod/patch
 //!   overrides on top of embedded defaults.
 //! - **Engineering Quality Tools**: [`Catalog::audit`] for CI translation linting and
-//!   [`PseudoConfig`] pseudo-localization for catching hardcoded strings and UI truncation early.
+//!   [`pseudo::PseudoConfig`] pseudo-localization for catching hardcoded strings and UI truncation
+//!   early.
+//!
+//! # Module Organization
+//! - Crate root: [`Catalog`], [`MessageBuilder`], [`Locale`], [`LocaleNegotiator`],
+//!   [`TextDirection`], [`FluentResource`], [`FluentBundle`], [`FluentArgs`], [`FluentValue`],
+//!   [`Error`], [`Result`], [`Diagnostic`], and [`DiagnosticKind`].
+//! - [`format`]: Number, currency, date/time, relative-time, list, display-name, and collation
+//!   formatters and their option types.
+//! - [`fluent`]: Full Mozilla Fluent API including [`fluent::CustomFunction`].
+//! - [`plural`]: CLDR plural categories, operands, and rule evaluation.
+//! - [`data`]: [`data::LocaleDataProvider`], [`data::StaticDataProvider`],
+//!   [`data::CustomDataProvider`], and symbol/pattern structs.
+//! - [`audit`]: Translation audit reports and issue diagnostics.
+//! - [`pseudo`]: Pseudo-localization configuration and modes.
+//! - [`prelude`]: Curated everyday imports (excluding `Error` and `Result` so `std::result::Result`
+//!   is never shadowed).
 //!
 //! # Quick Start
 //! ```fero
@@ -68,56 +85,43 @@
 //!
 //! # Feature Flags
 //! - `chrono`: Adds `From<chrono::NaiveDate>`, `From<chrono::NaiveDateTime>`, and
-//!   `From<chrono::DateTime<Tz>>` conversions for [`DateTimeParts`].
+//!   `From<chrono::DateTime<Tz>>` conversions for [`format::DateTimeParts`].
 //! - `serde`: Implements `Serialize` and `Deserialize` for [`Locale`].
 //! - `json`: Enables [`Catalog::add_json`] and `.json` file loading in [`Catalog::load_dir`].
 //! - `toml`: Enables [`Catalog::add_toml`] and `.toml` file loading in [`Catalog::load_dir`].
 
 #![deny(missing_docs)]
 
-mod audit;
+pub mod audit;
+pub mod data;
+pub mod fluent;
+pub mod format;
+pub mod plural;
+pub mod pseudo;
+
 mod catalog;
-mod data;
 mod error;
-mod fluent;
-mod format;
 mod locale;
-mod plural;
-mod pseudo;
 mod sys_locale;
 
-pub use audit::{AuditIssue, AuditIssueKind, AuditReport};
 pub use catalog::{Catalog, MessageBuilder};
-pub use data::{
-    CompactRule, CurrencyMeta, CustomDataProvider, DateTimeSymbols, ListPatterns, ListType,
-    LocaleDataProvider, NumberSymbols, RelativeUnit, RelativeUnitPatterns, StaticDataProvider,
-};
 pub use error::{Diagnostic, DiagnosticKind, Error, Result};
-pub use fluent::{CustomFunction, FluentArgs, FluentBundle, FluentResource, FluentValue};
-pub use format::{
-    CollationSensitivity, Collator, CollatorOptions, CompactDisplay, CurrencyDisplay, CurrencySign,
-    DateStyle, DateTimeFormatOptions, DateTimeFormatter, DateTimeParts, DisplayNameKind,
-    DisplayNames, ListFormatter, NumberFormatOptions, NumberFormatter, NumberStyle,
-    NumberingSystem, RelativeTimeFormatter, RelativeTimeNumeric, RoundingMode, SignDisplay,
-    TimeStyle,
-};
+pub use fluent::{FluentArgs, FluentBundle, FluentResource, FluentValue};
 pub use locale::{Locale, LocaleNegotiator, TextDirection};
-pub use plural::{PluralCategory, PluralOperands, PluralRuleType, PluralRules};
-pub use pseudo::{PseudoConfig, PseudoMode};
 
 /// Curated imports for everyday internationalization, Fluent messaging, and locale-aware
 /// formatting.
+///
+/// Intentionally excludes [`crate::Error`] and [`crate::Result`] so `use i18n::prelude::*;`
+/// never shadows `std::result::Result`.
 pub mod prelude {
     pub use crate::{
-        AuditIssue, AuditIssueKind, AuditReport, Catalog, CollationSensitivity, Collator,
-        CollatorOptions, CompactDisplay, CurrencyDisplay, CurrencySign, CustomDataProvider,
-        DateStyle, DateTimeFormatOptions, DateTimeFormatter, DateTimeParts, Diagnostic,
-        DiagnosticKind, DisplayNameKind, DisplayNames, Error, FluentArgs, FluentBundle,
-        FluentResource, FluentValue, ListFormatter, ListType, Locale, LocaleDataProvider,
-        LocaleNegotiator, MessageBuilder, NumberFormatOptions, NumberFormatter, NumberStyle,
-        NumberSymbols, NumberingSystem, PluralCategory, PluralOperands, PluralRuleType,
-        PluralRules, PseudoConfig, PseudoMode, RelativeTimeFormatter, RelativeTimeNumeric,
-        RelativeUnit, Result, RoundingMode, SignDisplay, StaticDataProvider, TextDirection,
-        TimeStyle,
+        Catalog, Locale, LocaleNegotiator, MessageBuilder, TextDirection,
+        data::{ListType, RelativeUnit},
+        fluent::{FluentArgs, FluentBundle, FluentResource, FluentValue},
+        format::{
+            DateStyle, DateTimeFormatOptions, DateTimeFormatter, DateTimeParts, ListFormatter,
+            NumberFormatOptions, NumberFormatter, RelativeTimeFormatter, TimeStyle,
+        },
     };
 }

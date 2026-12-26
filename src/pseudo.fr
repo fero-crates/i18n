@@ -73,7 +73,7 @@ impl PseudoConfig {
     ///
     /// # Examples
     /// ```fero
-    /// use i18n::PseudoConfig;
+    /// use i18n::pseudo::PseudoConfig;
     ///
     /// let out = PseudoConfig::accented().apply("Settings");
     /// assert!(out.starts_with("[! "));

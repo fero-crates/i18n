@@ -90,6 +90,8 @@ impl fmt::Display for Error {
     }
 }
 
+impl std::error::Error for Error {}
+
 /// Non-fatal diagnostic emitted during resilient Fluent parsing or message resolution.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Diagnostic {

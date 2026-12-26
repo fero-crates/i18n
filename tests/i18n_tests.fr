@@ -1,8 +1,14 @@
 //! End-to-end integration tests for the `i18n` crate.
 
-use std::cmp::Ordering;
+use std::{cmp::Ordering, sync::Arc};
 
-use i18n::prelude::*;
+use i18n::{
+    audit::AuditIssueKind,
+    data::{CustomDataProvider, NumberSymbols},
+    format::{CollatorOptions, DisplayNameKind},
+    prelude::*,
+    pseudo::PseudoConfig,
+};
 
 #[test]
 fn test_locale_parsing_negotiation_and_fallback_chains() {
@@ -340,6 +346,34 @@ fn test_chrono_interop() {
     assert_eq!(fmt.format(&parts), "Dec 24, 2026, 9:15 AM");
 }
 
+#[test]
+fn test_prelude_does_not_shadow_std_result_and_error_impls_std_error() {
+    fn parse_boxed(tag: &str) -> Result<Locale, Box<dyn std::error::Error + Send + Sync>> {
+        let loc = Locale::parse(tag)?;
+        Ok(loc)
+    }
+
+    assert_eq!(parse_boxed("en-US").unwrap().to_string(), "en-US");
+    let err = parse_boxed("").unwrap_err();
+    assert!(err.to_string().contains("invalid locale"));
+}
+
+#[test]
+fn test_catalog_and_bundle_are_send_and_sync() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Catalog>();
+    assert_send_sync::<FluentBundle>();
+    assert_send_sync::<CustomDataProvider>();
+
+    let mut cat = Catalog::new(Locale::en_us());
+    cat.add_ftl(Locale::en_us(), "hi = Hello, { $user }!\n");
+    let shared = Arc::new(cat);
+    assert_eq!(
+        shared.msg("hi").arg("user", "World").format(),
+        "Hello, World!"
+    );
+}
+
 #[cfg(feature = "json")]
 #[test]
 fn test_json_resource_loader() {
@@ -347,12 +381,13 @@ fn test_json_resource_loader() {
     let n = cat
         .add_json(
             Locale::en_us(),
-            r#"{"login": {"title": "Sign In", "hint": "Enter email"}}"#,
+            r#"{"login": {"title": "Sign In", "hint": "Enter email", "raw": "Use { carefully\nLine 2"}}"#,
         )
         .unwrap();
-    assert_eq!(n, 2);
+    assert_eq!(n, 3);
     assert_eq!(cat.t("login-title"), "Sign In");
     assert_eq!(cat.t("login-hint"), "Enter email");
+    assert_eq!(cat.t("login-raw"), "Use { carefully\nLine 2");
 }
 
 #[cfg(feature = "toml")]

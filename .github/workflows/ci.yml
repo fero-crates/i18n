@@ -34,22 +34,27 @@ jobs:
           "$env:USERPROFILE\.fero\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
       - name: Check formatting
-        if: runner.os != 'Windows'
         run: fero fmt --check
+
+      - name: Check all targets with warnings denied
+        run: |
+          fero check --all-targets -D warnings
+          fero check --all-targets --all-features -D warnings
 
       - name: Run tests across feature combinations
         run: |
-          fero test --check -D warnings
-          fero test --all-features --check -D warnings
-
-      - name: Check examples
-        run: fero check --examples -D warnings
+          fero test
+          fero test --features chrono
+          fero test --features serde
+          fero test --features json
+          fero test --features toml
+          fero test --all-features
 
       - name: Check benchmarks
         run: fero bench --no-run --check -D warnings
 
-      - name: Check doc coverage
-        run: fero doc --no-deps --all-features -D warnings --show-coverage --show-missing
+      - name: Check documentation
+        run: fero doc --no-deps -D warnings --show-coverage --show-missing
 
       - name: Check cross-platform targets
         if: runner.os == 'Linux'

@@ -22,7 +22,10 @@ pub enum DisplayNameKind {
 ///
 /// # Examples
 /// ```fero
-/// use i18n::{DisplayNameKind, DisplayNames, Locale};
+/// use i18n::{
+///     Locale,
+///     format::{DisplayNameKind, DisplayNames},
+/// };
 ///
 /// let zh_langs = DisplayNames::new(&Locale::zh_cn(), DisplayNameKind::Language);
 /// assert_eq!(zh_langs.of("ja"), Some("日语".to_string()));

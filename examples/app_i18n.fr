@@ -1,7 +1,7 @@
 //! End-to-end runnable example showcasing BCP 47 negotiation, Mozilla Fluent messages, CLDR
 //! formatting, translation auditing, and pseudo-localization.
 
-use i18n::prelude::*;
+use i18n::{prelude::*, pseudo::PseudoConfig};
 
 const EN_FTL: &str = r#"
 -brand = Fero Studio

@@ -1,6 +1,6 @@
 [package]
 name = "i18n"
-version = "0.2.0"
+version = "0.3.0"
 description = "Full-featured internationalization (i18n) library for Fero with BCP 47 locale negotiation, CLDR plural rules, localized number/currency/date/relative-time/list/display-name/collation formatting, Mozilla Fluent (FTL) message engine, translation auditing, and pseudo-localization"
 license = "MIT"
 repository = "https://github.com/fero-crates/i18n"

@@ -193,7 +193,10 @@ impl NumberFormatOptions {
 ///
 /// # Examples
 /// ```fero
-/// use i18n::{CompactDisplay, Locale, NumberFormatOptions, NumberFormatter};
+/// use i18n::{
+///     Locale,
+///     format::{CompactDisplay, NumberFormatOptions, NumberFormatter},
+/// };
 ///
 /// let de = NumberFormatter::with_options(
 ///     &Locale::parse("de-DE").unwrap(),
@@ -245,10 +248,70 @@ impl NumberFormatter {
         self.format_with_provider(value, &StaticDataProvider)
     }
 
-    /// Formats a signed 64-bit integer according to the configured locale and options.
+    /// Formats a signed 64-bit integer according to the configured locale and options without
+    /// floating-point precision loss.
     #[inline]
     pub fn format_int(&self, value: i64) -> String {
-        self.format(value as f64)
+        self.format_int_with_provider(value, &StaticDataProvider)
+    }
+
+    /// Formats a signed 64-bit integer without floating-point precision loss, resolving currency
+    /// display names through `provider` when needed.
+    pub fn format_int_with_provider(
+        &self,
+        value: i64,
+        provider: &dyn LocaleDataProvider,
+    ) -> String {
+        let abs_u64 = value.unsigned_abs();
+        if let NumberStyle::Compact(_) = &self.options.style {
+            let abs_f64 = abs_u64 as f64;
+            if self
+                .compact_rules
+                .iter()
+                .any(|rule| abs_f64 >= rule.threshold)
+            {
+                return self.format_with_provider(value as f64, provider);
+            }
+        }
+
+        let eff_neg = value < 0;
+        let is_zero = value == 0;
+        let (int_raw, min_f) = match &self.options.style {
+            NumberStyle::Decimal | NumberStyle::Compact(_) | NumberStyle::Unit(_) => (
+                abs_u64.to_string(),
+                self.options.min_fraction_digits.unwrap_or(0),
+            ),
+            NumberStyle::Percent => (
+                ((abs_u64 as u128) * 100).to_string(),
+                self.options.min_fraction_digits.unwrap_or(0),
+            ),
+            NumberStyle::Currency(code) => {
+                let meta = StaticDataProvider::currency_meta(code);
+                (
+                    abs_u64.to_string(),
+                    self.options
+                        .min_fraction_digits
+                        .unwrap_or(meta.fraction_digits),
+                )
+            }
+        };
+
+        let formatted_digits = format_int_and_frac(
+            &int_raw,
+            "",
+            self.options.min_integer_digits.max(1),
+            min_f,
+            self.options.use_grouping,
+            &self.symbols,
+        );
+        self.finish_formatted(
+            &formatted_digits,
+            eff_neg,
+            is_zero,
+            abs_u64 == 1,
+            "",
+            provider,
+        )
     }
 
     /// Formats `value`, resolving currency display names through `provider` when needed.
@@ -263,12 +326,6 @@ impl NumberFormatter {
                 "∞".to_string()
             };
         }
-
-        let num_sys = self
-            .options
-            .numbering_system
-            .or_else(|| NumberingSystem::parse(&self.symbols.default_numbering_system))
-            .unwrap_or(NumberingSystem::Latn);
 
         let negative = value.is_sign_negative() && value != 0.0;
         let abs_raw = if value == 0.0 { 0.0 } else { value.abs() };
@@ -350,7 +407,31 @@ impl NumberFormatter {
             self.options.use_grouping,
             &self.symbols,
         );
-        let localized_digits = num_sys.transliterate(&formatted_digits);
+        self.finish_formatted(
+            &formatted_digits,
+            eff_neg,
+            is_zero,
+            (abs_rounded - 1.0).abs() < 1e-9,
+            compact_suffix,
+            provider,
+        )
+    }
+
+    fn finish_formatted(
+        &self,
+        formatted_digits: &str,
+        eff_neg: bool,
+        is_zero: bool,
+        singular: bool,
+        compact_suffix: &str,
+        provider: &dyn LocaleDataProvider,
+    ) -> String {
+        let num_sys = self
+            .options
+            .numbering_system
+            .or_else(|| NumberingSystem::parse(&self.symbols.default_numbering_system))
+            .unwrap_or(NumberingSystem::Latn);
+        let localized_digits = num_sys.transliterate(formatted_digits);
 
         let sign_str = match self.options.sign_display {
             SignDisplay::Auto => {
@@ -432,7 +513,7 @@ impl NumberFormatter {
                 }
             }
             NumberStyle::Unit(unit_name) => {
-                let suf = localized_unit_suffix(&self.locale, unit_name, abs_rounded);
+                let suf = localized_unit_suffix(&self.locale, unit_name, singular);
                 format!("{}{}{}", sign_str, localized_digits, suf)
             }
         }
@@ -481,7 +562,24 @@ fn format_unsigned_decimal(
         Some(pos) => (&raw[..pos], &raw[pos + 1..]),
         None => (raw.as_str(), ""),
     };
+    format_int_and_frac(
+        int_part_raw,
+        frac_part_raw,
+        min_int,
+        min_frac,
+        use_grouping,
+        symbols,
+    )
+}
 
+fn format_int_and_frac(
+    int_part_raw: &str,
+    frac_part_raw: &str,
+    min_int: usize,
+    min_frac: usize,
+    use_grouping: bool,
+    symbols: &NumberSymbols,
+) -> String {
     // Pad integer part to min_int
     let mut int_digits = String::new();
     if int_part_raw.len() < min_int {
@@ -537,9 +635,8 @@ fn insert_groups(digits: &str, primary: usize, secondary: usize, sep: &str) -> S
     rev_chunks.join(sep)
 }
 
-fn localized_unit_suffix(locale: &Locale, unit: &str, abs_val: f64) -> String {
+fn localized_unit_suffix(locale: &Locale, unit: &str, singular: bool) -> String {
     let lang = locale.language();
-    let singular = (abs_val - 1.0).abs() < 1e-9;
     match (lang, unit) {
         (_, "celsius") => "°C".to_string(),
         (_, "fahrenheit") => "°F".to_string(),
@@ -643,5 +740,19 @@ mod tests {
             NumberFormatOptions::unit("kilometer-per-hour"),
         );
         assert_eq!(unit.format(80.0), "80公里/小时");
+    }
+
+    #[test]
+    fn format_int_preserves_full_i64_precision() {
+        let us = NumberFormatter::new(&Locale::en_us());
+        assert_eq!(us.format_int(9_007_199_254_740_993), "9,007,199,254,740,993");
+        assert_eq!(us.format_int(i64::MAX), "9,223,372,036,854,775,807");
+        assert_eq!(us.format_int(i64::MIN), "-9,223,372,036,854,775,808");
+
+        let usd = NumberFormatter::with_options(
+            &Locale::en_us(),
+            NumberFormatOptions::currency("USD").currency_sign(CurrencySign::Accounting),
+        );
+        assert_eq!(usd.format_int(-42), "($42.00)");
     }
 }

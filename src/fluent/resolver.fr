@@ -173,16 +173,19 @@ impl<'a> EvalContext<'a> {
                     return FluentValue::String(format!("{{{}}}", stack_key));
                 };
 
-                // Parameterized terms bind named arguments to a temporary local scope
-                let prev_local = self.local_args.take();
-                if let Some(call_args) = arguments {
+                // Evaluate term call arguments in the caller's scope before entering the term's
+                // temporary local scope.
+                let next_local = if let Some(call_args) = arguments {
                     let mut scoped = FluentArgs::new();
                     for na in call_args.named.iter() {
                         let v = self.eval_expression(&na.value);
                         scoped.insert(na.name.clone(), v);
                     }
-                    self.local_args = Some(scoped);
-                }
+                    Some(scoped)
+                } else {
+                    None
+                };
+                let prev_local = std::mem::replace(&mut self.local_args, next_local);
                 self.active_stack.push(stack_key);
                 let rendered = self.eval_pattern(pattern);
                 self.active_stack.pop();

@@ -139,7 +139,7 @@ pub struct RelativeUnitPatterns {
     pub next2_word: Option<String>,
 }
 
-/// Time unit for [`crate::RelativeTimeFormatter`].
+/// Time unit for [`crate::format::RelativeTimeFormatter`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum RelativeUnit {
     /// Seconds.
@@ -2096,7 +2096,7 @@ impl LocaleDataProvider for StaticDataProvider {
 /// Overlay [`LocaleDataProvider`] that layers user-supplied locale rules on top of a fallback
 /// provider (defaulting to [`StaticDataProvider`]).
 pub struct CustomDataProvider {
-    fallback: Box<dyn LocaleDataProvider>,
+    fallback: Box<dyn LocaleDataProvider + Send + Sync>,
     number_overrides: HashMap<String, NumberSymbols>,
     datetime_overrides: HashMap<String, DateTimeSymbols>,
     list_overrides: HashMap<(String, ListType), ListPatterns>,

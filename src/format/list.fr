@@ -9,7 +9,7 @@ use crate::{
 ///
 /// # Examples
 /// ```fero
-/// use i18n::{ListFormatter, ListType, Locale};
+/// use i18n::{Locale, data::ListType, format::ListFormatter};
 ///
 /// let en = ListFormatter::new(&Locale::en_us(), ListType::Conjunction);
 /// assert_eq!(en.format(&["Alice", "Bob", "Carol"]), "Alice, Bob, and Carol");
@@ -58,7 +58,22 @@ impl ListFormatter {
 }
 
 fn apply_pair(pattern: &str, a: &str, b: &str) -> String {
-    pattern.replace("{0}", a).replace("{1}", b)
+    let mut out = String::with_capacity(pattern.len() + a.len() + b.len());
+    let mut rest = pattern;
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix("{0}") {
+            out.push_str(a);
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("{1}") {
+            out.push_str(b);
+            rest = after;
+        } else {
+            let ch = rest.chars().next().unwrap();
+            out.push(ch);
+            rest = &rest[ch.len_utf8()..];
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -79,5 +94,12 @@ mod tests {
 
         let de = ListFormatter::new(&Locale::parse("de").unwrap(), ListType::Conjunction);
         assert_eq!(de.format(&["Eins", "Zwei", "Drei"]), "Eins, Zwei und Drei");
+    }
+
+    #[test]
+    fn list_elements_containing_placeholders_are_not_corrupted() {
+        let en = ListFormatter::new(&Locale::en_us(), ListType::Conjunction);
+        assert_eq!(en.format(&["{1}", "bar"]), "{1} and bar");
+        assert_eq!(en.format(&["{1}", "{0}", "baz"]), "{1}, {0}, and baz");
     }
 }

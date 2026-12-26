@@ -2,7 +2,7 @@
 //! chains, hot reloading, fluent message builders, direct CLDR formatting shortcuts, and
 //! translation auditing.
 
-use std::{collections::HashMap, rc::Rc};
+use std::{collections::HashMap, sync::Arc};
 
 use crate::{
     audit::{AuditReport, run_audit},
@@ -46,7 +46,7 @@ pub struct Catalog {
     active_locale: Locale,
     default_locale: Locale,
     bundles: HashMap<String, FluentBundle>,
-    data_provider: Rc<dyn LocaleDataProvider>,
+    data_provider: Arc<dyn LocaleDataProvider + Send + Sync>,
     custom_functions: HashMap<String, CustomFunction>,
     pseudo: PseudoConfig,
 }
@@ -64,7 +64,7 @@ impl Catalog {
             active_locale: default_locale.clone(),
             default_locale,
             bundles: HashMap::new(),
-            data_provider: Rc::new(StaticDataProvider),
+            data_provider: Arc::new(StaticDataProvider),
             custom_functions: HashMap::new(),
             pseudo: PseudoConfig::off(),
         }
@@ -122,8 +122,11 @@ impl Catalog {
     }
 
     /// Installs a custom [`LocaleDataProvider`] used by all bundles and direct formatting helpers.
-    pub fn set_data_provider<P: LocaleDataProvider + 'static>(&mut self, provider: P) {
-        let shared: Rc<dyn LocaleDataProvider> = Rc::new(provider);
+    pub fn set_data_provider<P: LocaleDataProvider + Send + Sync + 'static>(
+        &mut self,
+        provider: P,
+    ) {
+        let shared: Arc<dyn LocaleDataProvider + Send + Sync> = Arc::new(provider);
         self.data_provider = shared.clone();
         for bundle in self.bundles.values_mut() {
             bundle.set_data_provider(shared.clone());
@@ -134,10 +137,13 @@ impl Catalog {
     /// catalog.
     pub fn add_function<F>(&mut self, name: impl Into<String>, func: F)
     where
-        F: Fn(&[FluentValue], &[(String, FluentValue)], &Locale) -> FluentValue + 'static,
+        F: Fn(&[FluentValue], &[(String, FluentValue)], &Locale) -> FluentValue
+            + Send
+            + Sync
+            + 'static,
     {
         let key = name.into();
-        let shared: CustomFunction = Rc::new(func);
+        let shared: CustomFunction = Arc::new(func);
         self.custom_functions.insert(key.clone(), shared.clone());
         for bundle in self.bundles.values_mut() {
             bundle.functions.insert(key.clone(), shared.clone());

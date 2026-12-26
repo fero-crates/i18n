@@ -168,7 +168,10 @@ impl PluralOperands {
 ///
 /// # Examples
 /// ```fero
-/// use i18n::{Locale, PluralCategory, PluralRuleType, PluralRules};
+/// use i18n::{
+///     Locale,
+///     plural::{PluralCategory, PluralRuleType, PluralRules},
+/// };
 ///
 /// let ru = PluralRules::new(&Locale::parse("ru").unwrap(), PluralRuleType::Cardinal);
 /// assert_eq!(ru.select_int(1), PluralCategory::One);
