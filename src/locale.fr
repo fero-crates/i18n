@@ -421,7 +421,7 @@ impl Locale {
     pub fn direction(&self) -> TextDirection {
         let scr = self.effective_script();
         match scr.as_str() {
-            "Arab" | "Hebr" | "Syrc" | "Thaa" | "Nkoo" | "Adlm" | "Samr" | "Mand" => {
+            "Arab" | "Hebr" | "Syrc" | "Thaa" | "Nkoo" | "Adlm" | "Samr" | "Mand" | "Rohg" => {
                 TextDirection::Rtl
             }
             _ => TextDirection::Ltr,
@@ -912,6 +912,14 @@ fn likely_subtags(
         ("uz", Some("AF")) => return ("Arab", "AF"),
         ("az", Some("IR")) => return ("Arab", "IR"),
         ("mn", Some("CN")) => return ("Mong", "CN"),
+        ("ha", Some("SD")) => return ("Arab", "SD"),
+        ("kk", Some("CN")) => return ("Arab", "CN"),
+        ("ku", Some("IQ")) => return ("Arab", "IQ"),
+        ("ku", Some("IR")) => return ("Arab", "IR"),
+        ("ky", Some("CN")) => return ("Arab", "CN"),
+        ("sd", Some("IN")) => return ("Deva", "IN"),
+        ("ug", Some("KZ")) => return ("Cyrl", "KZ"),
+        ("yue", Some("CN")) => return ("Hans", "CN"),
         _ => {}
     }
 
@@ -990,6 +998,106 @@ fn likely_subtags(
         "ka" => ("Geor", "GE"),
         "hy" => ("Armn", "AM"),
         "am" => ("Ethi", "ET"),
+        "aa" | "om" => ("Latn", "ET"),
+        "ab" | "os" => ("Cyrl", "GE"),
+        "af" | "nr" | "ss" | "st" | "tn" | "ts" | "ve" | "xh" | "zu" => ("Latn", "ZA"),
+        "ak" | "ee" => ("Latn", "GH"),
+        "an" | "eu" | "gl" => ("Latn", "ES"),
+        "as" | "mni" => ("Beng", "IN"),
+        "av" | "ba" | "ce" | "cu" | "cv" | "kv" | "tt" | "sah" | "tyv" | "udm" | "myv" | "mdf"
+        | "kbd" | "krc" | "xal" | "bua" | "ady" | "kum" | "lez" | "inh" => ("Cyrl", "RU"),
+        "ay" => ("Latn", "BO"),
+        "az" => ("Latn", "AZ"),
+        "bi" => ("Latn", "VU"),
+        "bm" => ("Latn", "ML"),
+        "bo" => ("Tibt", "CN"),
+        "br" | "co" | "oc" => ("Latn", "FR"),
+        "bs" => ("Latn", "BA"),
+        "ch" => ("Latn", "GU"),
+        "cr" | "iu" | "oj" => ("Cans", "CA"),
+        "dv" => ("Thaa", "MV"),
+        "dz" => ("Tibt", "BT"),
+        "eo" | "ia" | "io" | "vo" => ("Latn", "001"),
+        "ff" | "wo" => ("Latn", "SN"),
+        "fj" => ("Latn", "FJ"),
+        "fo" => ("Latn", "FO"),
+        "fy" | "li" => ("Latn", "NL"),
+        "gd" | "kw" | "pi" => ("Latn", "GB"),
+        "gn" => ("Latn", "PY"),
+        "gv" => ("Latn", "IM"),
+        "ha" | "ig" | "kr" | "yo" => ("Latn", "NG"),
+        "ho" => ("Latn", "PG"),
+        "ht" => ("Latn", "HT"),
+        "hz" | "kj" | "ng" => ("Latn", "NA"),
+        "ie" => ("Latn", "EE"),
+        "ii" => ("Yiii", "CN"),
+        "ik" | "nv" => ("Latn", "US"),
+        "is" => ("Latn", "IS"),
+        "jv" | "su" => ("Latn", "ID"),
+        "kg" | "ln" | "lu" => ("Latn", "CD"),
+        "ki" => ("Latn", "KE"),
+        "kl" => ("Latn", "GL"),
+        "ks" => ("Arab", "IN"),
+        "ku" => ("Latn", "TR"),
+        "ky" => ("Cyrl", "KG"),
+        "la" => ("Latn", "VA"),
+        "lb" => ("Latn", "LU"),
+        "lg" => ("Latn", "UG"),
+        "mg" => ("Latn", "MG"),
+        "mh" => ("Latn", "MH"),
+        "mi" => ("Latn", "NZ"),
+        "mn" => ("Cyrl", "MN"),
+        "mt" => ("Latn", "MT"),
+        "na" => ("Latn", "NR"),
+        "nd" | "sn" => ("Latn", "ZW"),
+        "ny" => ("Latn", "MW"),
+        "or" => ("Orya", "IN"),
+        "qu" => ("Latn", "PE"),
+        "rm" => ("Latn", "CH"),
+        "rn" => ("Latn", "BI"),
+        "rw" => ("Latn", "RW"),
+        "sa" | "bho" | "mai" | "kok" | "doi" | "brx" | "awa" => ("Deva", "IN"),
+        "sc" => ("Latn", "IT"),
+        "sd" | "bal" | "skr" | "lah" | "hno" | "brh" | "khw" => ("Arab", "PK"),
+        "se" => ("Latn", "NO"),
+        "sg" => ("Latn", "CF"),
+        "si" => ("Sinh", "LK"),
+        "sm" => ("Latn", "WS"),
+        "so" => ("Latn", "SO"),
+        "sq" => ("Latn", "AL"),
+        "sw" => ("Latn", "TZ"),
+        "tg" => ("Cyrl", "TJ"),
+        "ti" => ("Ethi", "ET"),
+        "tk" => ("Latn", "TM"),
+        "to" => ("Latn", "TO"),
+        "ty" => ("Latn", "PF"),
+        "uz" => ("Latn", "UZ"),
+        "wa" => ("Latn", "BE"),
+        "za" => ("Latn", "CN"),
+        "ary" => ("Arab", "MA"),
+        "arz" => ("Arab", "EG"),
+        "apc" => ("Arab", "SY"),
+        "acm" | "ckb" => ("Arab", "IQ"),
+        "aeb" => ("Arab", "TN"),
+        "afb" => ("Arab", "KW"),
+        "ars" => ("Arab", "SA"),
+        "arq" => ("Arab", "DZ"),
+        "sdh" | "lrc" | "mzn" | "glk" | "bqi" | "azb" => ("Arab", "IR"),
+        "syr" => ("Syrc", "IQ"),
+        "nqo" => ("Nkoo", "GN"),
+        "rhg" => ("Rohg", "MM"),
+        "lad" => ("Hebr", "IL"),
+        "yue" => ("Hant", "HK"),
+        "wuu" | "hak" | "gan" | "hsn" => ("Hans", "CN"),
+        "lzh" => ("Hant", "CN"),
+        "sat" => ("Olck", "IN"),
+        "chr" => ("Cher", "US"),
+        "zgh" => ("Tfng", "MA"),
+        "rue" => ("Cyrl", "UA"),
+        "shn" => ("Mymr", "MM"),
+        "grc" => ("Grek", "GR"),
+        "cop" => ("Copt", "EG"),
+        "got" => ("Goth", "UA"),
         _ => ("Latn", "US"),
     }
 }
@@ -1039,6 +1147,16 @@ mod tests {
         assert_eq!(Locale::parse("he").unwrap().direction(), TextDirection::Rtl);
         assert_eq!(Locale::parse("fa").unwrap().direction(), TextDirection::Rtl);
         assert_eq!(Locale::parse("zh-CN").unwrap().direction(), TextDirection::Ltr);
+        for tag in [
+            "ckb-IQ", "sd-PK", "dv", "ks", "ug", "ary-MA", "ku-IQ", "syr",
+        ] {
+            assert_eq!(Locale::parse(tag).unwrap().direction(), TextDirection::Rtl, "{}", tag);
+        }
+        for tag in ["ku", "sd-IN", "ug-KZ", "fil", "mn"] {
+            assert_eq!(Locale::parse(tag).unwrap().direction(), TextDirection::Ltr, "{}", tag);
+        }
+        assert_eq!(Locale::parse("yue-HK").unwrap().effective_script(), "Hant");
+        assert_eq!(Locale::parse("si").unwrap().effective_script(), "Sinh");
     }
 
     #[test]
