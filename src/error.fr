@@ -120,7 +120,8 @@ pub enum DiagnosticKind {
     MissingVariable,
     /// Referenced function name is not registered.
     UnknownFunction,
-    /// Cyclic reference detected between messages or terms.
+    /// Cyclic reference detected between messages or terms, or so many placeables or nested
+    /// references that formatting was stopped.
     CyclicReference,
     /// Invalid argument passed to a built-in or custom function.
     InvalidArgument,

@@ -162,6 +162,9 @@ fn cmd_compile(args: &[String]) -> Result<(), String> {
     }
 
     if in_path.is_file() {
+        if audit_base.is_some() {
+            return Err("--audit needs a directory of locales, not a single file".to_string());
+        }
         compile_single_file(in_path, output.as_deref(), strict, emit_fr.as_deref())
     } else if in_path.is_dir() {
         compile_directory(
@@ -442,6 +445,9 @@ fn cmd_audit(args: &[String]) -> Result<(), String> {
         loaded,
         catalog.available_locales().len()
     );
+    for (path, diagnostic) in catalog.load_diagnostics() {
+        eprintln!("warning ({}): {}", path, diagnostic);
+    }
     let report = catalog.audit(&base_loc);
     println!("{}", report);
     if report.is_clean() {

@@ -556,8 +556,9 @@ files = { $count ->
    *[other] { NUMBER($count, minimumFractionDigits: 0) } files
 }
 "#;
-        let (entries, diags) = parse_ftl(src);
-        assert!(diags.is_empty());
+        let parsed = parse_ftl(src);
+        assert!(parsed.diagnostics.is_empty());
+        let entries = parsed.entries;
         let bytes = encode_entries(&entries);
         assert!(bytes.starts_with(b"FTLB"));
         let decoded = decode_entries(&bytes).unwrap();

@@ -21,6 +21,19 @@ impl Decimal {
         }
     }
 
+    /// Reads digits with an optional sign and fraction, and tells whether there is a minus sign.
+    pub(crate) fn parse(text: &str) -> Option<(bool, Decimal)> {
+        let negative = text.starts_with('-');
+        let digits = text.strip_prefix(['-', '+']).unwrap_or(text);
+        let (int, frac) = digits.split_once('.').unwrap_or((digits, ""));
+        let valid = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+        if int.is_empty() || !valid(int) || !valid(frac) {
+            return None;
+        }
+        let digits = format!("{}{}", int, frac);
+        Some((negative, Decimal::from_digits(&digits, int.len())))
+    }
+
     /// The shortest digits that stand for `value`, a finite number that is not negative.
     pub(crate) fn from_f64(value: f64) -> Decimal {
         let text = format!("{}", value.abs());
@@ -200,6 +213,17 @@ mod tests {
         ];
         for (mode, negative, value, want) in cases {
             assert_eq!(round(value, 2, mode, negative), want, "{:?} {}", mode, value);
+        }
+    }
+
+    #[test]
+    fn parses_only_plain_digits() {
+        let (negative, d) = Decimal::parse("-0012.50").unwrap();
+        assert!(negative);
+        assert_eq!(d.to_string(), "12.50");
+        assert_eq!(Decimal::parse("+7").unwrap().1.to_string(), "7");
+        for text in ["", "-", ".5", "1e3", "NaN", "1.2.3", "--1"] {
+            assert!(Decimal::parse(text).is_none(), "{}", text);
         }
     }
 

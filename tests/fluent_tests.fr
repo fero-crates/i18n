@@ -1,0 +1,235 @@
+//! Tests of the Fluent parser, resolver and catalog loading.
+
+use std::fmt::Write;
+
+use i18n::{prelude::*, *};
+
+fn format(source: &str, id: &str, args: &FluentArgs) -> (String, Vec<Diagnostic>) {
+    let mut bundle = FluentBundle::new(Locale::en_us());
+    bundle.add_resource(FluentResource::parse(source));
+    let (text, diagnostics) = bundle.format(id, args);
+    (text.unwrap_or_else(|| "(none)".to_string()), diagnostics)
+}
+
+fn text(source: &str, id: &str) -> String {
+    format(source, id, &FluentArgs::new()).0
+}
+
+fn errors(source: &str) -> Vec<(usize, usize)> {
+    let resource = FluentResource::parse(source);
+    let position = |d: &Diagnostic| (d.line.unwrap(), d.column.unwrap());
+    resource.diagnostics().iter().map(position).collect()
+}
+
+#[test]
+fn wrong_escapes_are_reported_and_do_not_panic() {
+    assert_eq!(text(r#"a = { "\u00e9 \U01F602 \\ \"" }"#, "a"), "é \u{1f602} \\ \"");
+    assert!(errors(r#"a = { "\u00e9 \U01F602 \\ \"" }"#).is_empty());
+
+    assert_eq!(text(r#"a = x{ "\é" }"#, "a"), "xé");
+    assert_eq!(errors(r#"a = x{ "\é" }"#), [(1, 9)]);
+    assert_eq!(text(r#"a = { "\u000é" }"#, "a"), "\u{fffd}é");
+    assert_eq!(errors(r#"a = { "\u000é" }"#), [(1, 8)]);
+    // Half of a surrogate pair
+    assert_eq!(text(r#"a = { "\uD83D" }"#, "a"), "\u{fffd}");
+    assert_eq!(errors(r#"a = { "\uD83D" }"#).len(), 1);
+}
+
+#[test]
+fn blank_lines_in_messages() {
+    let source = "a =\n\n    first\n     \n    second\n\n\nb = x\n";
+    assert_eq!(text(source, "a"), "first\n\nsecond");
+    assert_eq!(text(source, "b"), "x");
+    assert!(errors(source).is_empty());
+    let source = "a =\r\n    first\r\n   \r\n      second\r\n    .t = T\r\n";
+    assert_eq!(text(source, "a"), "first\n\n  second");
+}
+
+#[test]
+fn an_error_leaves_out_one_entry_only() {
+    let source = "a = 1\nb = x { $y\nc = 3\nd = { \"open }\ne = 5\nf = } 6\ng = 7\n";
+    for (id, want) in [("a", "1"), ("c", "3"), ("e", "5"), ("g", "7")] {
+        assert_eq!(text(source, id), want);
+    }
+    for id in ["b", "d", "f"] {
+        assert_eq!(text(source, id), "(none)");
+    }
+    assert_eq!(errors(source), [(3, 1), (4, 14), (6, 5)]);
+
+    // Only the attribute with the error is left out.
+    let source = "m = M\n    .a = { $ }\n        more\n    .b = B\nn = N\n";
+    let mut bundle = FluentBundle::new(Locale::en_us());
+    bundle.add_resource(FluentResource::parse(source));
+    assert!(!bundle.has_attribute("m", "a"));
+    assert!(bundle.has_attribute("m", "b"));
+    assert!(bundle.has_message("n"));
+}
+
+#[test]
+fn a_select_without_default_is_reported() {
+    let source = "a = { $n ->\n    [one] x\n    [two] y\n }\n";
+    assert_eq!(errors(source), [(1, 12)]);
+    assert_eq!(text(source, "a"), "x");
+}
+
+#[test]
+fn deep_nesting_is_an_error() {
+    for depth in [90, 1000, 100_000] {
+        let source = format!("a = {}1{}\nb = x\n", "{".repeat(depth), "}".repeat(depth));
+        assert_eq!(text(&source, "b"), "x");
+        assert_eq!(errors(&source).is_empty(), depth == 90);
+        // What is accepted can also be compiled.
+        let bytes = FluentResource::parse(&source).to_bytes();
+        assert!(FluentResource::from_bytes(&bytes).is_ok());
+    }
+    let mut source = String::from("a = ");
+    for _ in 0..30 {
+        source.push_str("{ $x ->\n  *[a] ");
+    }
+    source.push_str(&"x\n }".repeat(30));
+    source.push('\n');
+    let resource = FluentResource::parse(&source);
+    assert!(resource.diagnostics().is_empty());
+    assert!(FluentResource::from_bytes(&resource.to_bytes()).is_ok());
+}
+
+#[test]
+fn formatting_stops_at_the_limit_of_placeables() {
+    let mut source = String::from("m0 = lol\n");
+    for i in 1..10 {
+        let ten = format!("{{ m{} }}", i - 1).repeat(10);
+        writeln!(source, "m{} = {}", i, ten).unwrap();
+    }
+    let mut bundle = FluentBundle::new(Locale::en_us());
+    bundle.add_resource(FluentResource::parse(&source));
+    let (out, diagnostics) = bundle.format("m9", &FluentArgs::new());
+    assert!(out.unwrap().len() < 100_000);
+    assert_eq!(diagnostics.len(), 1);
+    // 100 placeables with "lol", and the 10 around them
+    let (out, diagnostics) = bundle.format("m2", &FluentArgs::new());
+    assert_eq!(out.unwrap(), "lol".repeat(100));
+    assert!(diagnostics.is_empty());
+    bundle.set_max_placeables(109);
+    assert_eq!(bundle.format("m2", &FluentArgs::new()).1.len(), 1);
+    bundle.set_max_placeables(200_000);
+    let (out, diagnostics) = bundle.format("m5", &FluentArgs::new());
+    assert_eq!(out.unwrap().len(), 300_000);
+    assert!(diagnostics.is_empty());
+
+    // A long chain of references does not overflow the stack.
+    let mut source = String::from("m0 = end\n");
+    for i in 1..20_000 {
+        writeln!(source, "m{} = {{ m{} }}", i, i - 1).unwrap();
+    }
+    let mut bundle = FluentBundle::new(Locale::en_us());
+    bundle.set_max_placeables(usize::MAX);
+    bundle.add_resource(FluentResource::parse(&source));
+    assert_eq!(bundle.format("m19999", &FluentArgs::new()).1.len(), 1);
+    assert_eq!(bundle.format("m99", &FluentArgs::new()).0.as_deref(), Some("end"));
+
+    let digits =
+        "a = { NUMBER(1, minimumFractionDigits: 100000000, minimumIntegerDigits: 100000000) }";
+    assert!(text(digits, "a").len() < 1000);
+}
+
+#[test]
+fn terms_see_only_their_own_arguments() {
+    let source = "-v = V { $name } W
+-case = { $case ->
+    [gen] Foxes
+   *[nom] Fox
+ }
+a = { -v }
+b = { -v(name: \"Z\") }
+c = { -case }
+d = { -case(case: $case) }
+";
+    let args = FluentArgs::new().with("name", "Ann").with("case", "gen");
+    assert_eq!(format(source, "a", &args).0, "V {$name} W");
+    assert_eq!(format(source, "b", &args).0, "V Z W");
+    assert_eq!(format(source, "c", &args), ("Fox".to_string(), Vec::new()));
+    assert_eq!(format(source, "d", &args).0, "Foxes");
+}
+
+#[test]
+fn the_plural_form_is_that_of_the_shown_digits() {
+    let select =
+        |call: &str| format!("a = {{ {} ->\n    [one] one\n   *[other] other\n }}\n", call);
+    let n = |value: f64| FluentArgs::new().with("n", value);
+    let zero_digits = select("NUMBER($n, maximumFractionDigits: 0)");
+    assert_eq!(format(&zero_digits, "a", &n(1.004)).0, "one");
+    assert_eq!(format(&zero_digits, "a", &n(1.6)).0, "other");
+    let one_digit = select("NUMBER($n, minimumFractionDigits: 1)");
+    assert_eq!(format(&one_digit, "a", &n(1.0)).0, "other");
+    let default = select("NUMBER($n)");
+    assert_eq!(format(&default, "a", &n(1.0)).0, "one");
+    assert_eq!(format(&default, "a", &n(1.0001)).0, "one");
+    // The digits of a percentage are not those of the number.
+    let percent = select("NUMBER($n, style: \"percent\")");
+    assert_eq!(format(&percent, "a", &n(1.0)).0, "one");
+}
+
+#[test]
+fn numbers_keep_their_digits() {
+    assert_eq!(text("a = { 5.50 } { -3 } { 0.1234567 }", "a"), "5.50 -3 0.1234567");
+    let source = "a = { $n }\nb = { NUMBER($n, useGrouping: \"false\") }\n";
+    let args = FluentArgs::new().with("n", 9_007_199_254_740_993_i64);
+    assert_eq!(format(source, "a", &args).0, "9,007,199,254,740,993");
+    assert_eq!(format(source, "b", &args).0, "9007199254740993");
+    let args = FluentArgs::new().with("n", i64::MIN);
+    assert_eq!(format(source, "b", &args).0, "-9223372036854775808");
+    let args = FluentArgs::new().with("n", FluentValue::decimal("1.50"));
+    assert_eq!(format(source, "a", &args).0, "1.50");
+    assert_eq!(FluentValue::from(7_i64), FluentValue::from(7));
+}
+
+#[test]
+fn an_audit_without_the_base_locale_is_not_clean() {
+    let mut catalog = Catalog::new(Locale::en_us());
+    catalog.add_ftl(Locale::en_us(), "a = A\n");
+    catalog.add_ftl(Locale::parse("de").unwrap(), "a = A\n");
+    assert!(catalog.audit(&Locale::en_us()).is_clean());
+    let report = catalog.audit(&Locale::en_gb());
+    assert_eq!(report.len(), 1);
+    assert_eq!(report.issues_for(&Locale::en_gb()).len(), 1);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn reloading_keeps_what_was_added_and_fails_as_a_whole() {
+    let dir = std::env::temp_dir().join(format!("i18n_reload_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("de")).unwrap();
+    let write = |name: &str, content: &str| std::fs::write(dir.join(name), content).unwrap();
+    write("en-US.ftl", "a = file\nc = only here\nbad = { $\n");
+    write("de/x.ftl", "a = Datei\n");
+    let dir_name = dir.display().to_string();
+
+    let mut catalog = Catalog::new(Locale::en_us());
+    catalog.add_ftl(Locale::en_us(), "a = built in\nb = also built in\n");
+    assert_eq!(catalog.load_dir(&dir_name).unwrap(), 2);
+    assert_eq!((catalog.t("a"), catalog.t("b")), ("file".to_string(), "also built in".to_string()));
+    assert_eq!(catalog.load_diagnostics().len(), 1);
+    assert!(catalog.load_diagnostics()[0].0.ends_with("en-US.ftl"));
+    catalog.add_ftl(Locale::en_us(), "d = added later\n");
+
+    // A file that cannot be decoded, and a directory that is not there
+    write("fr.ftlb", "FTLB, but only half");
+    write("en-US.ftl", "a = new\n");
+    assert!(catalog.reload_dir(&dir_name).is_err());
+    assert!(catalog.reload_dir(&format!("{}/none", dir_name)).is_err());
+    assert!(catalog.load_dir(&dir_name).is_err());
+    assert_eq!(catalog.t("a"), "file");
+    assert_eq!(catalog.t("c"), "only here");
+
+    std::fs::remove_file(dir.join("fr.ftlb")).unwrap();
+    std::fs::remove_dir_all(dir.join("de")).unwrap();
+    assert_eq!(catalog.reload_dir(&dir_name).unwrap(), 1);
+    assert_eq!(catalog.t("a"), "new");
+    assert_eq!(catalog.t("b"), "also built in");
+    assert_eq!(catalog.t("c"), "c");
+    assert_eq!(catalog.t("d"), "added later");
+    assert!(catalog.load_diagnostics().is_empty());
+    assert_eq!(catalog.available_locales().len(), 1);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

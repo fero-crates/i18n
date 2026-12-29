@@ -10,7 +10,8 @@ use crate::{catalog::Catalog, fluent::ast::Message, locale::Locale};
 pub enum AuditIssueKind {
     /// Syntax error recorded during Fluent parsing.
     ParseError,
-    /// Message present in the base locale is missing from the target locale.
+    /// Message present in the base locale is missing from the target locale. With the key `*`:
+    /// the base locale itself has no messages.
     MissingMessage,
     /// Message exists in the target locale but not in the base locale.
     ExtraMessage,
@@ -109,6 +110,15 @@ pub(crate) fn run_audit(catalog: &Catalog, base_locale: &Locale) -> AuditReport 
     let mut issues: Vec<AuditIssue> = Vec::new();
     let base_key = base_locale.base().to_string();
     let base_bundle = catalog.bundle_exact(base_locale);
+    if base_bundle.is_none() {
+        issues.push(AuditIssue {
+            locale: base_locale.clone(),
+            kind: AuditIssueKind::MissingMessage,
+            key: "*".to_string(),
+            detail: "no resources are loaded for the base locale, so nothing was compared"
+                .to_string(),
+        });
+    }
 
     // Check every bundle for internal parse errors and broken references
     for (bkey, bundle) in catalog.bundles_iter() {

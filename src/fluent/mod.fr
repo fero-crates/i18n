@@ -20,6 +20,9 @@ use crate::{
     plural::PluralRuleType,
 };
 
+/// Default of [`FluentBundle::set_max_placeables`].
+pub(crate) const DEFAULT_MAX_PLACEABLES: usize = 1000;
+
 /// Signature for a custom Fluent function registered via [`FluentBundle::add_function`].
 pub type CustomFunction =
     Arc<dyn Fn(&[FluentValue], &[(String, FluentValue)], &Locale) -> FluentValue + Send + Sync>;
@@ -33,7 +36,8 @@ pub enum FluentValue {
     Number {
         /// Numeric value.
         value: f64,
-        /// Optional exact decimal representation preserving trailing zeros for CLDR `v` operand.
+        /// Optional exact decimal digits: with the trailing zeros that are shown and that count
+        /// for the plural form, and for integers that an `f64` cannot hold.
         raw: Option<String>,
         /// Optional pre-formatted display string (produced by `NUMBER(...)`).
         formatted: Option<String>,
@@ -76,6 +80,9 @@ impl FluentValue {
     }
 }
 
+/// An `f64` holds the integers up to here exactly; larger ones need their digits too.
+const MAX_EXACT_INTEGER: u64 = 1 << 53;
+
 impl From<&str> for FluentValue {
     fn from(s: &str) -> FluentValue {
         FluentValue::String(s.to_string())
@@ -103,7 +110,7 @@ impl From<i64> for FluentValue {
     fn from(v: i64) -> FluentValue {
         FluentValue::Number {
             value: v as f64,
-            raw: None,
+            raw: (v.unsigned_abs() > MAX_EXACT_INTEGER).then(|| v.to_string()),
             formatted: None,
             rule_type: PluralRuleType::Cardinal,
         }
@@ -114,7 +121,7 @@ impl From<usize> for FluentValue {
     fn from(v: usize) -> FluentValue {
         FluentValue::Number {
             value: v as f64,
-            raw: None,
+            raw: (v as u64 > MAX_EXACT_INTEGER).then(|| v.to_string()),
             formatted: None,
             rule_type: PluralRuleType::Cardinal,
         }
@@ -202,10 +209,10 @@ impl FluentResource {
     /// Parses `source` resiliently: syntax errors are recorded in [`FluentResource::diagnostics`]
     /// while valid entries are preserved.
     pub fn parse(source: &str) -> FluentResource {
-        let (entries, diagnostics) = parse_ftl(source);
+        let parsed = parse_ftl(source);
         FluentResource {
-            entries,
-            diagnostics,
+            entries: parsed.entries,
+            diagnostics: parsed.diagnostics,
         }
     }
 
@@ -295,6 +302,7 @@ impl FluentResource {
 /// assert_eq!(text.as_deref(), Some("5 unread emails"));
 /// assert!(diags.is_empty());
 /// ```
+#[derive(Clone)]
 pub struct FluentBundle {
     pub(crate) locale: Locale,
     pub(crate) messages: HashMap<String, Message>,
@@ -302,6 +310,7 @@ pub struct FluentBundle {
     pub(crate) functions: HashMap<String, CustomFunction>,
     pub(crate) data_provider: Arc<dyn LocaleDataProvider + Send + Sync>,
     pub(crate) use_isolating: bool,
+    pub(crate) max_placeables: usize,
     pub(crate) parse_diagnostics: Vec<Diagnostic>,
 }
 
@@ -320,6 +329,7 @@ impl FluentBundle {
             functions: HashMap::new(),
             data_provider: Arc::new(StaticDataProvider),
             use_isolating: is_rtl,
+            max_placeables: DEFAULT_MAX_PLACEABLES,
             parse_diagnostics: Vec::new(),
         }
     }
@@ -334,6 +344,15 @@ impl FluentBundle {
     /// placeables.
     pub fn set_use_isolating(&mut self, enabled: bool) {
         self.use_isolating = enabled;
+    }
+
+    /// Sets how many placeables one message may evaluate, those of the messages and terms it refers
+    /// to included. The default is 1000.
+    ///
+    /// Formatting stops there with a diagnostic: a few short messages that refer to each other can
+    /// otherwise make gigabytes of text.
+    pub fn set_max_placeables(&mut self, max: usize) {
+        self.max_placeables = max;
     }
 
     /// Replaces the [`LocaleDataProvider`] used by built-in formatting functions.
@@ -387,8 +406,8 @@ impl FluentBundle {
                     src.push('\n');
                 }
             }
-            let res = FluentResource::parse(&src);
-            if res.diagnostics.is_empty() && res.entries.len() == 1 {
+            let res = parse_ftl(&src);
+            if !res.incomplete && res.entries.len() == 1 {
                 if let Some(Entry::Message(mut msg)) = res.entries.into_iter().next() {
                     if msg.attributes.is_empty() && msg.value.is_some() {
                         msg.id = id_str.clone();

@@ -316,12 +316,32 @@ impl NumberFormatter {
         self.format_decimal(&Decimal::from_f64(value), negative, provider)
     }
 
-    fn format_decimal(
+    pub(crate) fn format_decimal(
         &self,
         value: &Decimal,
         negative: bool,
         provider: &dyn LocaleDataProvider,
     ) -> String {
+        let (shown, shortened) = self.rounded(value, negative);
+        let is_zero = shown.is_zero();
+        let text = shown.to_string();
+        let category = PluralRules::new(&self.locale, PluralRuleType::Cardinal)
+            .select(PluralOperands::from_decimal_str(&text));
+        let sign = self.sign(negative && !is_zero, is_zero);
+        if let Some(alone) = shortened.and_then(|p| p.alone.as_deref()) {
+            if text == "1" {
+                return format!("{}{}", sign, alone);
+            }
+        }
+        self.finish(sign, &self.digits(&shown), category, shortened, provider)
+    }
+
+    /// The number that is shown for `value`, and what stands for the rest in compact notation.
+    pub(crate) fn rounded(
+        &self,
+        value: &Decimal,
+        negative: bool,
+    ) -> (Decimal, Option<&CompactPattern>) {
         let (min, max) = (
             self.options.min_fraction_digits,
             self.options.max_fraction_digits,
@@ -365,18 +385,7 @@ impl NumberFormatter {
                 }
             }
         };
-
-        let is_zero = shown.is_zero();
-        let text = shown.to_string();
-        let category = PluralRules::new(&self.locale, PluralRuleType::Cardinal)
-            .select(PluralOperands::from_decimal_str(&text));
-        let sign = self.sign(negative && !is_zero, is_zero);
-        if let Some(alone) = shortened.and_then(|p| p.alone.as_deref()) {
-            if text == "1" {
-                return format!("{}{}", sign, alone);
-            }
-        }
-        self.finish(sign, &self.digits(&shown), category, shortened, provider)
+        (shown, shortened)
     }
 
     /// The digits of `value` with separators, still as `0` to `9`.

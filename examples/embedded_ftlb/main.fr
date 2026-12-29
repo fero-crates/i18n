@@ -1,14 +1,12 @@
 //! Directory example showcasing a per-example `build.fr` generating typed message keys into
-//! `$OUT_DIR`, compile-time `.ftl` embedding with `include_str`, `.ftlb` binary compilation and
+//! `$OUT_DIR` together with the text of the `.ftl` files, `.ftlb` binary compilation and
 //! checksummed decoding, and CI translation auditing.
 
 #[path = "$OUT_DIR/keys.fr"]
 mod keys;
 
 use i18n::prelude::*;
-
-const EN_US_FTL: &str = include_str("locales/en-US.ftl");
-const ZH_CN_FTL: &str = include_str("locales/zh-CN.ftl");
+use keys::{EN_US_FTL, ZH_CN_FTL};
 
 fn main() {
     // 1. Parse embedded `.ftl` resources and compile them into compact checksummed `.ftlb` buffers

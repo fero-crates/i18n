@@ -8,7 +8,10 @@ use crate::{
     audit::{AuditReport, run_audit},
     data::{ListType, LocaleDataProvider, RelativeUnit, StaticDataProvider},
     error::{Diagnostic, Error, Result},
-    fluent::{CustomFunction, FluentArgs, FluentBundle, FluentResource, FluentValue},
+    fluent::{
+        CustomFunction, DEFAULT_MAX_PLACEABLES, FluentArgs, FluentBundle, FluentResource,
+        FluentValue,
+    },
     format::{
         Collator, CollatorOptions, CompactDisplay, DateTimeFormatOptions, DateTimeFormatter,
         DateTimeParts, DisplayNameKind, DisplayNames, ListFormatter, NumberFormatOptions,
@@ -29,7 +32,7 @@ use crate::{
 ///   runtime to pick up updated translations without restarting.
 /// - **Layered Overrides**: load compiled-in defaults first via [`Catalog::add_ftl`], then overlay
 ///   external mod or patch files via [`Catalog::load_dir`] — matching keys override cleanly while
-///   unmodified keys retain their defaults.
+///   unmodified keys retain their defaults, also after [`Catalog::reload_dir`].
 ///
 /// # Examples
 /// ```fero
@@ -46,8 +49,12 @@ pub struct Catalog {
     active_locale: Locale,
     default_locale: Locale,
     bundles: HashMap<String, FluentBundle>,
+    /// The bundles without what came from directories; `None` while nothing did.
+    added: Option<HashMap<String, FluentBundle>>,
+    load_diagnostics: Vec<(String, Diagnostic)>,
     data_provider: Arc<dyn LocaleDataProvider + Send + Sync>,
     custom_functions: HashMap<String, CustomFunction>,
+    max_placeables: usize,
     pseudo: PseudoConfig,
 }
 
@@ -64,8 +71,11 @@ impl Catalog {
             active_locale: default_locale.clone(),
             default_locale,
             bundles: HashMap::new(),
+            added: None,
+            load_diagnostics: Vec::new(),
             data_provider: Arc::new(StaticDataProvider),
             custom_functions: HashMap::new(),
+            max_placeables: DEFAULT_MAX_PLACEABLES,
             pseudo: PseudoConfig::off(),
         }
     }
@@ -128,7 +138,7 @@ impl Catalog {
     ) {
         let shared: Arc<dyn LocaleDataProvider + Send + Sync> = Arc::new(provider);
         self.data_provider = shared.clone();
-        for bundle in self.bundles.values_mut() {
+        for bundle in self.all_bundles_mut() {
             bundle.set_data_provider(shared.clone());
         }
     }
@@ -145,8 +155,17 @@ impl Catalog {
         let key = name.into();
         let shared: CustomFunction = Arc::new(func);
         self.custom_functions.insert(key.clone(), shared.clone());
-        for bundle in self.bundles.values_mut() {
+        for bundle in self.all_bundles_mut() {
             bundle.functions.insert(key.clone(), shared.clone());
+        }
+    }
+
+    /// Sets how many placeables one message may evaluate, in all current and future bundles. See
+    /// [`FluentBundle::set_max_placeables`].
+    pub fn set_max_placeables(&mut self, max: usize) {
+        self.max_placeables = max;
+        for bundle in self.all_bundles_mut() {
+            bundle.set_max_placeables(max);
         }
     }
 
@@ -164,19 +183,47 @@ impl Catalog {
     /// Clears all loaded translation bundles (useful before full hot-reload).
     pub fn clear_bundles(&mut self) {
         self.bundles.clear();
+        self.added = None;
     }
 
-    fn ensure_bundle(&mut self, locale: Locale) -> &mut FluentBundle {
+    fn all_bundles_mut(&mut self) -> impl Iterator<Item = &mut FluentBundle> {
+        let added = self
+            .added
+            .iter_mut()
+            .flat_map(|bundles| bundles.values_mut());
+        self.bundles.values_mut().chain(added)
+    }
+
+    fn new_bundle(&self, locale: &Locale) -> FluentBundle {
+        let mut bundle = FluentBundle::new(locale.clone());
+        bundle.set_data_provider(self.data_provider.clone());
+        bundle.set_max_placeables(self.max_placeables);
+        for (fname, fimpl) in self.custom_functions.iter() {
+            bundle.functions.insert(fname.clone(), fimpl.clone());
+        }
+        bundle
+    }
+
+    /// Adds what was parsed for `locale`; `from_directory`: [`Catalog::reload_dir`] replaces it.
+    fn merge(&mut self, locale: &Locale, parsed: Parsed, from_directory: bool) {
         let key = locale.base().to_string();
         if !self.bundles.contains_key(&key) {
-            let mut bundle = FluentBundle::new(locale);
-            bundle.set_data_provider(self.data_provider.clone());
-            for (fname, fimpl) in self.custom_functions.iter() {
-                bundle.functions.insert(fname.clone(), fimpl.clone());
-            }
-            self.bundles.insert(key.clone(), bundle);
+            self.bundles.insert(key.clone(), self.new_bundle(locale));
         }
-        self.bundles.get_mut(&key).unwrap()
+        if !from_directory {
+            if self
+                .added
+                .as_ref()
+                .is_some_and(|added| !added.contains_key(&key))
+            {
+                let bundle = self.new_bundle(locale);
+                self.added.as_mut().unwrap().insert(key.clone(), bundle);
+            }
+            if let Some(bundle) = self.added.as_mut().and_then(|added| added.get_mut(&key)) {
+                parsed.clone().add_to(bundle);
+            }
+        }
+        parsed.add_to(self.bundles.get_mut(&key).unwrap());
     }
 
     /// Resiliently parses and merges a Fluent (`.ftl`) resource into `locale`.
@@ -185,7 +232,7 @@ impl Catalog {
     pub fn add_ftl(&mut self, locale: Locale, source: &str) -> Vec<Diagnostic> {
         let resource = FluentResource::parse(source);
         let diags = resource.diagnostics().to_vec();
-        self.ensure_bundle(locale).add_resource(resource);
+        self.merge(&locale, Parsed::resource(resource), false);
         diags
     }
 
@@ -193,7 +240,7 @@ impl Catalog {
     /// the first syntax error.
     pub fn add_ftl_strict(&mut self, locale: Locale, source: &str) -> Result<()> {
         let resource = FluentResource::parse_strict(source)?;
-        self.ensure_bundle(locale).add_resource(resource);
+        self.merge(&locale, Parsed::resource(resource), false);
         Ok(())
     }
 
@@ -203,7 +250,7 @@ impl Catalog {
     pub fn add_binary(&mut self, locale: Locale, bytes: &[u8]) -> Result<usize> {
         let resource = FluentResource::from_bytes(bytes)?;
         let count = resource.entry_count();
-        self.ensure_bundle(locale).add_resource(resource);
+        self.merge(&locale, Parsed::resource(resource), false);
         Ok(count)
     }
 
@@ -229,17 +276,9 @@ impl Catalog {
     /// its string entries into `locale`, returning the number of messages imported.
     #[cfg(feature = "json")]
     pub fn add_json(&mut self, locale: Locale, source: &str) -> Result<usize> {
-        let val: json::Value = json::from_str(source).map_err(|e| Error::InvalidResource {
-            format: "json".to_string(),
-            message: e.to_string(),
-        })?;
-        let mut pairs: Vec<(String, String)> = Vec::new();
-        flatten_json_value("", &val, &mut pairs);
-        let count = pairs.len();
-        let bundle = self.ensure_bundle(locale);
-        for (k, v) in pairs {
-            bundle.add_simple_message(k, v);
-        }
+        let parsed = parse_json(source)?;
+        let count = parsed.texts.len();
+        self.merge(&locale, parsed, false);
         Ok(count)
     }
 
@@ -247,17 +286,9 @@ impl Catalog {
     /// entries into `locale`, returning the number of messages imported.
     #[cfg(feature = "toml")]
     pub fn add_toml(&mut self, locale: Locale, source: &str) -> Result<usize> {
-        let table = toml::parse(source).map_err(|e| Error::InvalidResource {
-            format: "toml".to_string(),
-            message: e.to_string(),
-        })?;
-        let mut pairs: Vec<(String, String)> = Vec::new();
-        flatten_toml_table("", &table, &mut pairs);
-        let count = pairs.len();
-        let bundle = self.ensure_bundle(locale);
-        for (k, v) in pairs {
-            bundle.add_simple_message(k, v);
-        }
+        let parsed = parse_toml(source)?;
+        let count = parsed.texts.len();
+        self.merge(&locale, parsed, false);
         Ok(count)
     }
 
@@ -275,15 +306,48 @@ impl Catalog {
     /// - Subdirectory per locale: `locales/en-US/common.ftl`, `locales/en-US/menu.ftl`
     ///
     /// When the `json` or `toml` features are enabled, `.json` and `.toml` files are loaded too.
-    /// Returns the total number of resource files loaded.
+    /// Returns the total number of resource files loaded. If a file cannot be read or decoded, that
+    /// is the error, and nothing is loaded. Syntax errors in `.ftl` files only leave out the
+    /// messages they are in: see [`Catalog::load_diagnostics`].
     pub fn load_dir(&mut self, dir_path: &str) -> Result<usize> {
-        load_dir_impl(self, dir_path)
+        let files = read_dir_files(dir_path)?;
+        if self.added.is_none() {
+            self.added = Some(self.bundles.clone());
+        }
+        self.load_diagnostics.clear();
+        Ok(self.merge_files(files))
     }
 
-    /// Clears all loaded bundles and reloads them from `dir_path` for live hot-reload.
+    /// Replaces all that was loaded from directories by what is in `dir_path` now, for live
+    /// hot-reload.
+    ///
+    /// Translations added in other ways ([`Catalog::add_ftl`], [`Catalog::add_binary`], ...) stay,
+    /// and `dir_path` overrides them. After an error the catalog is as it was.
     pub fn reload_dir(&mut self, dir_path: &str) -> Result<usize> {
-        self.clear_bundles();
-        self.load_dir(dir_path)
+        let files = read_dir_files(dir_path)?;
+        match &self.added {
+            Some(added) => self.bundles = added.clone(),
+            None => self.added = Some(self.bundles.clone()),
+        }
+        self.load_diagnostics.clear();
+        Ok(self.merge_files(files))
+    }
+
+    fn merge_files(&mut self, files: Vec<LoadedFile>) -> usize {
+        let count = files.len();
+        for file in files {
+            let found = file.parsed.resource.diagnostics().iter();
+            self.load_diagnostics
+                .extend(found.map(|d| (file.path.clone(), d.clone())));
+            self.merge(&file.locale, file.parsed, true);
+        }
+        count
+    }
+
+    /// Returns the syntax errors in the files of the last [`Catalog::load_dir`] or
+    /// [`Catalog::reload_dir`], each with the path of its file.
+    pub fn load_diagnostics(&self) -> &[(String, Diagnostic)] {
+        &self.load_diagnostics
     }
 
     /// Looks up and formats message `id` without arguments, falling back through the locale chain
@@ -596,66 +660,71 @@ fn read_binary_file(path: &str) -> Result<Vec<u8>> {
     })
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn load_dir_impl(catalog: &mut Catalog, dir_path: &str) -> Result<usize> {
-    let rd = std::fs::read_dir(dir_path).map_err(|e| Error::Io {
-        path: dir_path.to_string(),
-        message: e.to_string(),
-    })?;
-    let mut entries: Vec<std::path::PathBuf> = Vec::new();
-    for entry in rd {
-        let entry = entry.map_err(|e| Error::Io {
-            path: dir_path.to_string(),
-            message: e.to_string(),
-        })?;
-        entries.push(entry.path());
-    }
-    entries.sort();
+/// The content of one file or source.
+#[derive(Clone)]
+struct Parsed {
+    resource: FluentResource,
+    /// Keys and texts of a JSON or TOML file.
+    texts: Vec<(String, String)>,
+}
 
-    let mut loaded = 0usize;
-    for path in entries {
+impl Parsed {
+    fn resource(resource: FluentResource) -> Parsed {
+        Parsed {
+            resource,
+            texts: Vec::new(),
+        }
+    }
+
+    #[cfg(any(feature = "json", feature = "toml"))]
+    fn texts(texts: Vec<(String, String)>) -> Parsed {
+        Parsed {
+            resource: FluentResource::parse(""),
+            texts,
+        }
+    }
+
+    fn add_to(self, bundle: &mut FluentBundle) {
+        bundle.add_resource(self.resource);
+        for (key, text) in self.texts {
+            bundle.add_simple_message(key, text);
+        }
+    }
+}
+
+struct LoadedFile {
+    path: String,
+    locale: Locale,
+    parsed: Parsed,
+}
+
+/// Reads all files of `dir_path`, before any of them is added to a catalog.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_dir_files(dir_path: &str) -> Result<Vec<LoadedFile>> {
+    let mut files = Vec::new();
+    for path in list_dir(std::path::Path::new(dir_path))? {
         if path.is_dir() {
-            let Some(folder_name) = path.file_name().and_then(|s| s.to_str()) else {
+            let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            let Ok(locale) = Locale::parse(name) else {
                 continue;
             };
-            let Ok(loc) = Locale::parse(folder_name) else {
-                continue;
-            };
-            let sub_rd = std::fs::read_dir(&path).map_err(|e| Error::Io {
-                path: path.display().to_string(),
-                message: e.to_string(),
-            })?;
-            let mut sub_files: Vec<std::path::PathBuf> = Vec::new();
-            for se in sub_rd {
-                let se = se.map_err(|e| Error::Io {
-                    path: path.display().to_string(),
-                    message: e.to_string(),
-                })?;
-                sub_files.push(se.path());
-            }
-            sub_files.sort();
-            for sf in sub_files {
-                if sf.is_file() && load_typed_file(catalog, &loc, &sf)? {
-                    loaded += 1;
+            for file in list_dir(&path)? {
+                if file.is_file() {
+                    files.extend(read_typed_file(&locale, &file)?);
                 }
             }
         } else if path.is_file() {
-            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            let Ok(loc) = Locale::parse(stem) else {
-                continue;
-            };
-            if load_typed_file(catalog, &loc, &path)? {
-                loaded += 1;
+            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+            if let Ok(locale) = Locale::parse(stem) {
+                files.extend(read_typed_file(&locale, &path)?);
             }
         }
     }
-    Ok(loaded)
+    Ok(files)
 }
 
 #[cfg(target_arch = "wasm32")]
-fn load_dir_impl(_catalog: &mut Catalog, dir_path: &str) -> Result<usize> {
+fn read_dir_files(dir_path: &str) -> Result<Vec<LoadedFile>> {
     Err(Error::UnsupportedPlatform {
         message: format!(
             "directory loading ('{}') is unavailable on wasm32; use Catalog::add_ftl with embedded strings",
@@ -664,55 +733,85 @@ fn load_dir_impl(_catalog: &mut Catalog, dir_path: &str) -> Result<usize> {
     })
 }
 
+/// The paths in a directory, sorted.
 #[cfg(not(target_arch = "wasm32"))]
-fn load_typed_file(catalog: &mut Catalog, locale: &Locale, path: &std::path::Path) -> Result<bool> {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let path_str = path.display().to_string();
-    if ext == "ftl" {
-        let content = read_text_file(&path_str)?;
-        let _ = catalog.add_ftl(locale.clone(), &content);
-        return Ok(true);
+fn list_dir(dir: &std::path::Path) -> Result<Vec<std::path::PathBuf>> {
+    let io_error = |e: std::io::Error| Error::Io {
+        path: dir.display().to_string(),
+        message: e.to_string(),
+    };
+    let mut paths = Vec::new();
+    for entry in std::fs::read_dir(dir).map_err(io_error)? {
+        paths.push(entry.map_err(io_error)?.path());
     }
-    if ext == "ftlb" {
-        let bytes = read_binary_file(&path_str)?;
-        let _ = catalog.add_binary(locale.clone(), &bytes)?;
-        return Ok(true);
-    }
-    if ext == "json" {
-        return try_load_json_file(catalog, locale, &path_str);
-    }
-    if ext == "toml" {
-        return try_load_toml_file(catalog, locale, &path_str);
-    }
-    Ok(false)
+    paths.sort();
+    Ok(paths)
 }
 
+/// Reads a file by its extension; `None` for other kinds of files.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_typed_file(locale: &Locale, path: &std::path::Path) -> Result<Option<LoadedFile>> {
+    let extension = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let path = path.display().to_string();
+    let parsed = match extension.to_ascii_lowercase().as_str() {
+        "ftl" => Some(Parsed::resource(FluentResource::parse(&read_text_file(
+            &path,
+        )?))),
+        "ftlb" => Some(Parsed::resource(FluentResource::from_bytes(
+            &read_binary_file(&path)?,
+        )?)),
+        "json" => read_json(&path)?,
+        "toml" => read_toml(&path)?,
+        _ => None,
+    };
+    Ok(parsed.map(|parsed| LoadedFile {
+        path,
+        locale: locale.clone(),
+        parsed,
+    }))
+}
+
+// Without the feature the file is not one of the kinds that are loaded.
 #[cfg(all(not(target_arch = "wasm32"), feature = "json"))]
-fn try_load_json_file(catalog: &mut Catalog, locale: &Locale, path_str: &str) -> Result<bool> {
-    let content = read_text_file(path_str)?;
-    let _ = catalog.add_json(locale.clone(), &content)?;
-    Ok(true)
+fn read_json(path: &str) -> Result<Option<Parsed>> {
+    parse_json(&read_text_file(path)?).map(Some)
 }
 
 #[cfg(all(not(target_arch = "wasm32"), not(feature = "json")))]
-fn try_load_json_file(_catalog: &mut Catalog, _locale: &Locale, _path_str: &str) -> Result<bool> {
-    Ok(false)
+fn read_json(_path: &str) -> Result<Option<Parsed>> {
+    Ok(None)
 }
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "toml"))]
-fn try_load_toml_file(catalog: &mut Catalog, locale: &Locale, path_str: &str) -> Result<bool> {
-    let content = read_text_file(path_str)?;
-    let _ = catalog.add_toml(locale.clone(), &content)?;
-    Ok(true)
+fn read_toml(path: &str) -> Result<Option<Parsed>> {
+    parse_toml(&read_text_file(path)?).map(Some)
 }
 
 #[cfg(all(not(target_arch = "wasm32"), not(feature = "toml")))]
-fn try_load_toml_file(_catalog: &mut Catalog, _locale: &Locale, _path_str: &str) -> Result<bool> {
-    Ok(false)
+fn read_toml(_path: &str) -> Result<Option<Parsed>> {
+    Ok(None)
+}
+
+#[cfg(feature = "json")]
+fn parse_json(source: &str) -> Result<Parsed> {
+    let value: json::Value = json::from_str(source).map_err(|e| Error::InvalidResource {
+        format: "json".to_string(),
+        message: e.to_string(),
+    })?;
+    let mut texts: Vec<(String, String)> = Vec::new();
+    flatten_json_value("", &value, &mut texts);
+    Ok(Parsed::texts(texts))
+}
+
+#[cfg(feature = "toml")]
+fn parse_toml(source: &str) -> Result<Parsed> {
+    let table = toml::parse(source).map_err(|e| Error::InvalidResource {
+        format: "toml".to_string(),
+        message: e.to_string(),
+    })?;
+    let mut texts: Vec<(String, String)> = Vec::new();
+    flatten_toml_table("", &table, &mut texts);
+    Ok(Parsed::texts(texts))
 }
 
 #[cfg(feature = "json")]

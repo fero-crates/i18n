@@ -10,8 +10,8 @@ use crate::{
     },
     format::{
         CompactDisplay, CurrencyDisplay, CurrencySign, DateStyle, DateTimeFormatOptions,
-        DateTimeFormatter, ListFormatter, NumberFormatOptions, NumberFormatter, NumberStyle,
-        RelativeTimeFormatter, RelativeTimeNumeric, TimeStyle,
+        DateTimeFormatter, Decimal, ListFormatter, NumberFormatOptions, NumberFormatter,
+        NumberStyle, RelativeTimeFormatter, RelativeTimeNumeric, TimeStyle,
     },
     plural::{PluralCategory, PluralOperands, PluralRuleType, PluralRules},
 };
@@ -19,12 +19,20 @@ use crate::{
 const FSI: &str = "\u{2068}";
 const PDI: &str = "\u{2069}";
 
+/// How deeply references, selects and arguments may be nested while a message is evaluated.
+const MAX_DEPTH: usize = 250;
+
 pub(crate) struct EvalContext<'a> {
     pub(crate) bundle: &'a FluentBundle,
     pub(crate) args: &'a FluentArgs,
+    /// The arguments of the term that is evaluated. A term sees only these.
     pub(crate) local_args: Option<FluentArgs>,
     pub(crate) diagnostics: &'a mut Vec<Diagnostic>,
     pub(crate) active_stack: Vec<String>,
+    placeables: usize,
+    depth: usize,
+    /// One of the limits was passed: nothing more is evaluated.
+    stopped: bool,
 }
 
 impl<'a> EvalContext<'a> {
@@ -39,16 +47,22 @@ impl<'a> EvalContext<'a> {
             local_args: None,
             diagnostics,
             active_stack: Vec::new(),
+            placeables: 0,
+            depth: 0,
+            stopped: false,
         }
     }
 
     fn lookup_var(&self, name: &str) -> Option<&FluentValue> {
-        if let Some(ref local) = self.local_args {
-            if let Some(v) = local.get(name) {
-                return Some(v);
-            }
-        }
-        self.args.get(name)
+        self.local_args.as_ref().unwrap_or(self.args).get(name)
+    }
+
+    fn stop(&mut self, what: &str) {
+        self.stopped = true;
+        self.diagnostics.push(Diagnostic::runtime(
+            DiagnosticKind::CyclicReference,
+            format!("formatting stopped: {}", what),
+        ));
     }
 
     pub(crate) fn eval_pattern(&mut self, pattern: &Pattern) -> String {
@@ -58,6 +72,14 @@ impl<'a> EvalContext<'a> {
             match elem {
                 PatternElement::Text(t) => out.push_str(t),
                 PatternElement::Placeable(expr) => {
+                    self.placeables += 1;
+                    if !self.stopped && self.placeables > self.bundle.max_placeables {
+                        self.stop("the message has too many placeables");
+                        out.push_str("{???}");
+                    }
+                    if self.stopped {
+                        break;
+                    }
                     let val = self.eval_expression(expr);
                     let rendered = self.format_value(&val);
                     if isolate {
@@ -74,6 +96,20 @@ impl<'a> EvalContext<'a> {
     }
 
     fn eval_expression(&mut self, expr: &Expression) -> FluentValue {
+        if self.stopped {
+            return FluentValue::String(String::new());
+        }
+        if self.depth >= MAX_DEPTH {
+            self.stop("the message is nested too deeply");
+            return FluentValue::String("{???}".to_string());
+        }
+        self.depth += 1;
+        let value = self.eval_nested(expr);
+        self.depth -= 1;
+        value
+    }
+
+    fn eval_nested(&mut self, expr: &Expression) -> FluentValue {
         match expr {
             Expression::StringLiteral(s) => FluentValue::String(s.clone()),
             Expression::NumberLiteral { raw, value } => FluentValue::Number {
@@ -86,10 +122,13 @@ impl<'a> EvalContext<'a> {
                 if let Some(v) = self.lookup_var(name) {
                     v.clone()
                 } else {
-                    self.diagnostics.push(Diagnostic::runtime(
-                        DiagnosticKind::MissingVariable,
-                        format!("missing variable '${}'", name),
-                    ));
+                    // The arguments of a term are optional.
+                    if self.local_args.is_none() {
+                        self.diagnostics.push(Diagnostic::runtime(
+                            DiagnosticKind::MissingVariable,
+                            format!("missing variable '${}'", name),
+                        ));
+                    }
                     FluentValue::String(format!("{{${}}}", name))
                 }
             }
@@ -175,17 +214,12 @@ impl<'a> EvalContext<'a> {
 
                 // Evaluate term call arguments in the caller's scope before entering the term's
                 // temporary local scope.
-                let next_local = if let Some(call_args) = arguments {
-                    let mut scoped = FluentArgs::new();
-                    for na in call_args.named.iter() {
-                        let v = self.eval_expression(&na.value);
-                        scoped.insert(na.name.clone(), v);
-                    }
-                    Some(scoped)
-                } else {
-                    None
-                };
-                let prev_local = std::mem::replace(&mut self.local_args, next_local);
+                let mut scoped = FluentArgs::new();
+                for na in arguments.iter().flat_map(|a| a.named.iter()) {
+                    let v = self.eval_expression(&na.value);
+                    scoped.insert(na.name.clone(), v);
+                }
+                let prev_local = self.local_args.replace(scoped);
                 self.active_stack.push(stack_key);
                 let rendered = self.eval_pattern(pattern);
                 self.active_stack.pop();
@@ -300,7 +334,7 @@ impl<'a> EvalContext<'a> {
         pos: &[FluentValue],
         named: &[(String, FluentValue)],
     ) -> FluentValue {
-        let Some(val) = pos.first().and_then(FluentValue::as_f64) else {
+        let Some((first, val)) = first_number(pos) else {
             self.diagnostics.push(Diagnostic::runtime(
                 DiagnosticKind::InvalidArgument,
                 "NUMBER() requires a numeric first argument",
@@ -378,23 +412,13 @@ impl<'a> EvalContext<'a> {
             }
         }
 
-        let fmt = NumberFormatter::with_provider(
-            &self.bundle.locale,
-            opts.clone(),
-            &*self.bundle.data_provider,
-        );
-        let formatted = fmt.format_with_provider(val, &*self.bundle.data_provider);
-
-        // Preserve visible fractional digits in `raw` so `{ NUMBER($n, minimumFractionDigits: 1) ->
-        // ... }` evaluates CLDR plural operands (`v`) accurately.
-        let raw_decimal = match opts.min_fraction_digits {
-            Some(min_f) if min_f > 0 => Some(format!("{:.*}", min_f, val)),
-            _ => None,
-        };
-
+        // The plural form is that of the digits that are shown; for percentages and compact
+        // numbers, which show another number, that of the value.
+        let shows_value = !matches!(opts.style, NumberStyle::Percent | NumberStyle::Compact(_));
+        let (formatted, shown) = self.format_number(first, val, opts);
         FluentValue::Number {
             value: val,
-            raw: raw_decimal,
+            raw: shown.filter(|_| shows_value),
             formatted: Some(formatted),
             rule_type,
         }
@@ -405,7 +429,7 @@ impl<'a> EvalContext<'a> {
         pos: &[FluentValue],
         named: &[(String, FluentValue)],
     ) -> FluentValue {
-        let Some(val) = pos.first().and_then(FluentValue::as_f64) else {
+        let Some((first, val)) = first_number(pos) else {
             return FluentValue::String("NaN".to_string());
         };
         let mut code = pos
@@ -436,9 +460,7 @@ impl<'a> EvalContext<'a> {
                 _ => {}
             }
         }
-        let fmt =
-            NumberFormatter::with_provider(&self.bundle.locale, opts, &*self.bundle.data_provider);
-        FluentValue::String(fmt.format_with_provider(val, &*self.bundle.data_provider))
+        FluentValue::String(self.format_number(first, val, opts).0)
     }
 
     fn builtin_datetime(
@@ -562,7 +584,7 @@ impl<'a> EvalContext<'a> {
     }
 
     fn builtin_unit(&self, pos: &[FluentValue], named: &[(String, FluentValue)]) -> FluentValue {
-        let Some(val) = pos.first().and_then(FluentValue::as_f64) else {
+        let Some((first, val)) = first_number(pos) else {
             return FluentValue::String(String::new());
         };
         let mut unit_name = pos
@@ -577,12 +599,29 @@ impl<'a> EvalContext<'a> {
                 }
             }
         }
-        let fmt = NumberFormatter::with_provider(
-            &self.bundle.locale,
-            NumberFormatOptions::unit(&unit_name),
-            &*self.bundle.data_provider,
-        );
-        FluentValue::String(fmt.format_with_provider(val, &*self.bundle.data_provider))
+        let opts = NumberFormatOptions::unit(&unit_name);
+        FluentValue::String(self.format_number(first, val, opts).0)
+    }
+
+    /// Formats the number `source`, which is `value`, and returns also the digits that are shown.
+    fn format_number(
+        &self,
+        source: &FluentValue,
+        value: f64,
+        options: NumberFormatOptions,
+    ) -> (String, Option<String>) {
+        let provider = &*self.bundle.data_provider;
+        let formatter = NumberFormatter::with_provider(&self.bundle.locale, options, provider);
+        if !value.is_finite() {
+            return (formatter.format_with_provider(value, provider), None);
+        }
+        let (negative, digits) =
+            exact_digits(source).unwrap_or_else(|| (value < 0.0, Decimal::from_f64(value)));
+        let shown = formatter.rounded(&digits, negative).0.to_string();
+        (
+            formatter.format_decimal(&digits, negative, provider),
+            Some(shown),
+        )
     }
 
     fn format_value(&self, val: &FluentValue) -> String {
@@ -594,12 +633,11 @@ impl<'a> EvalContext<'a> {
                 if let Some(f) = formatted {
                     return f.clone();
                 }
-                let nf = NumberFormatter::with_provider(
-                    &self.bundle.locale,
-                    NumberFormatOptions::default(),
-                    &*self.bundle.data_provider,
-                );
-                nf.format_with_provider(*value, &*self.bundle.data_provider)
+                let mut options = NumberFormatOptions::default();
+                if let Some((_, digits)) = exact_digits(val) {
+                    options = options.fraction_digits(digits.frac.len(), digits.frac.len());
+                }
+                self.format_number(val, *value, options).0
             }
             FluentValue::DateTime(parts) => {
                 let df = DateTimeFormatter::with_provider(
@@ -618,5 +656,22 @@ impl<'a> EvalContext<'a> {
                 lf.format(items)
             }
         }
+    }
+}
+
+fn first_number(args: &[FluentValue]) -> Option<(&FluentValue, f64)> {
+    let first = args.first()?;
+    Some((first, first.as_f64()?))
+}
+
+/// The digits that came with a number, unless they are those of an earlier `NUMBER(...)`.
+fn exact_digits(value: &FluentValue) -> Option<(bool, Decimal)> {
+    match value {
+        FluentValue::Number {
+            raw: Some(raw),
+            formatted: None,
+            ..
+        } => Decimal::parse(raw),
+        _ => None,
     }
 }
