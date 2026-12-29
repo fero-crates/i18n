@@ -1,5 +1,6 @@
 //! Locale-aware formatters and collation modeled after ECMA-402 (`Intl`) and ICU4X.
 
+mod collation_data;
 mod collator;
 mod datetime;
 mod decimal;

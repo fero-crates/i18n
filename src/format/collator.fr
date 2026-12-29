@@ -1,9 +1,12 @@
 //! Locale-aware string comparison and sorting with configurable case/diacritic sensitivity and
 //! natural numeric collation (`"file2" < "file10"`).
 
-use std::cmp::Ordering;
+use std::{cmp::Ordering, collections::HashMap, sync::OnceLock};
 
-use crate::locale::Locale;
+use crate::{
+    format::collation_data::{DECOMPOSITIONS, EXPANSIONS, MARKS, ORDER},
+    locale::Locale,
+};
 
 /// Sensitivity level controlling which character differences affect ordering.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -64,6 +67,12 @@ impl CollatorOptions {
 
 /// Locale-aware string comparator and sorter.
 ///
+/// The order is CLDR's, for Latin, Greek, Cyrillic, Hebrew, Arabic, Devanagari, Thai and kana, with
+/// the letters that a language puts elsewhere: `ä` after `z` in Swedish, `ch` after `h` in Czech.
+/// Hangul syllables are in dictionary order. Chinese characters and the letters of other scripts
+/// are in the order of their code points, which is not that of pinyin or of the number of strokes.
+/// Composed and decomposed letters are the same.
+///
 /// # Examples
 /// ```fero
 /// use i18n::{
@@ -83,8 +92,15 @@ impl CollatorOptions {
 /// ```
 #[derive(Clone, Debug)]
 pub struct Collator {
-    locale: Locale,
     options: CollatorOptions,
+    /// Letters that the language puts elsewhere than the shared order.
+    letters: Vec<Letter>,
+    /// The order of accents, where the language has its own.
+    marks: Vec<(char, u32)>,
+    /// The scripts whose letters come before all others.
+    first_scripts: &'static [Script],
+    /// `I` is the capital of `ı`, and `İ` that of `i`.
+    dotless_i: bool,
 }
 
 impl Collator {
@@ -97,204 +113,505 @@ impl Collator {
         if locale.unicode_extension("kf") == Some("upper") {
             opts.upper_first = true;
         }
-        Collator {
-            locale: locale.clone(),
-            options: opts,
-        }
+        Collator::with_options(locale, opts)
     }
 
     /// Creates a [`Collator`] with explicit [`CollatorOptions`].
     pub fn with_options(locale: &Locale, options: CollatorOptions) -> Collator {
-        Collator {
-            locale: locale.clone(),
+        let language = locale.language();
+        let script = locale.effective_script();
+        let mut collator = Collator {
             options,
-        }
+            letters: Vec::new(),
+            marks: Vec::new(),
+            first_scripts: first_scripts(&script),
+            dotless_i: matches!(language, "tr" | "az"),
+        };
+        collator.apply(rules(language, &script));
+        collator
     }
 
     /// Compares `a` and `b` according to the collator's locale and options.
     pub fn compare(&self, a: &str, b: &str) -> Ordering {
-        let lang = self.locale.language();
-        let a_chars = self.filter_chars(a);
-        let b_chars = self.filter_chars(b);
-
-        // Primary pass: base letters (and numeric segments if enabled)
-        let primary = self.compare_primary(&a_chars, &b_chars, lang);
-        if primary != Ordering::Equal {
-            return primary;
+        if a == b {
+            return Ordering::Equal;
         }
-
-        // Secondary pass: diacritics
-        if matches!(
-            self.options.sensitivity,
-            CollationSensitivity::Accent | CollationSensitivity::Variant
-        ) {
-            let sec = compare_accents(&a_chars, &b_chars);
-            if sec != Ordering::Equal {
-                return sec;
-            }
-        }
-
-        // Tertiary pass: case
-        if matches!(
-            self.options.sensitivity,
-            CollationSensitivity::Case | CollationSensitivity::Variant
-        ) {
-            let tert = compare_case(&a_chars, &b_chars, self.options.upper_first);
-            if tert != Ordering::Equal {
-                return tert;
-            }
-        }
-
-        Ordering::Equal
+        self.key(a).cmp(&self.key(b))
     }
 
     /// Sorts a mutable slice of `String`s in place.
     pub fn sort(&self, items: &mut [String]) {
-        items.sort_by(|a, b| self.compare(a, b));
+        items.sort_by_cached_key(|s| self.key(s));
     }
 
     /// Sorts a mutable slice of `&str` in place.
     pub fn sort_str_slice(&self, items: &mut [&str]) {
-        items.sort_by(|a, b| self.compare(a, b));
+        items.sort_by_cached_key(|s| self.key(s));
     }
 
-    fn filter_chars(&self, s: &str) -> Vec<char> {
-        if self.options.ignore_punctuation {
-            s.chars()
-                .filter(|c| {
-                    !c.is_ascii_punctuation() && !matches!(c, '—' | '–' | '…' | '，' | '。' | '、')
-                })
-                .collect()
-        } else {
-            s.chars().collect()
+    /// Takes over rules like `&n<ñ&o<ö<<ő`: behind `&` a letter of the shared order or of an
+    /// earlier rule, behind `<` one that follows it, behind `<<` one that differs from it like
+    /// an accent.
+    fn apply(&mut self, rules: &str) {
+        let table = table();
+        for rule in rules.split('&').skip(1) {
+            let mut items = rule.split('<');
+            let start = items.next().unwrap_or("");
+            let first = start.chars().next().unwrap_or(' ');
+            let earlier = self
+                .letters
+                .iter()
+                .find(|l| l.text.iter().copied().eq(start.chars()));
+            let mut weight = earlier.map_or_else(
+                || table.weights.get(&first).copied().unwrap_or_default(),
+                |letter| letter.weight,
+            );
+            let mut mark = table.marks.get(&first).copied();
+            let mut accents = 0;
+            let mut like_accent = false;
+            for item in items {
+                if item.is_empty() {
+                    like_accent = true;
+                    continue;
+                }
+                if let Some(mark) = &mut mark {
+                    *mark += 1;
+                    self.marks.extend(item.chars().next().map(|c| (c, *mark)));
+                    continue;
+                }
+                if like_accent {
+                    accents += 1;
+                } else {
+                    weight.primary += 1;
+                    accents = 0;
+                }
+                weight.accent = if accents == 0 {
+                    0
+                } else {
+                    OWN_ACCENT + accents
+                };
+                like_accent = false;
+                self.letters.push(Letter {
+                    text: decompose(item),
+                    weight,
+                });
+            }
         }
+        // `dzs` before `dz`
+        self.letters
+            .sort_by_key(|l| std::cmp::Reverse(l.text.len()));
     }
 
-    fn compare_primary(&self, a: &[char], b: &[char], lang: &str) -> Ordering {
-        let mut ia = 0usize;
-        let mut ib = 0usize;
-        while ia < a.len() && ib < b.len() {
-            if self.options.numeric && a[ia].is_ascii_digit() && b[ib].is_ascii_digit() {
-                let sa = ia;
-                while ia < a.len() && a[ia].is_ascii_digit() {
-                    ia += 1;
-                }
-                let sb = ib;
-                while ib < b.len() && b[ib].is_ascii_digit() {
-                    ib += 1;
-                }
-                let ord = compare_numeric_runs(&a[sa..ia], &b[sb..ib]);
-                if ord != Ordering::Equal {
-                    return ord;
-                }
+    /// What `text` is compared by: first the letters, then their accents, then their case.
+    fn key(&self, text: &str) -> Key {
+        let table = table();
+        let mut chars = decompose(text);
+        if self.options.ignore_punctuation {
+            chars.retain(|c| {
+                !c.is_ascii_punctuation() && !matches!(c, '—' | '–' | '…' | '，' | '。' | '、')
+            });
+        }
+        // Thai writes these vowels before the consonant they follow
+        let mut i = 0;
+        while i + 1 < chars.len() {
+            if ('เ'..='ไ').contains(&chars[i]) && ('ก'..='ฮ').contains(&chars[i + 1]) {
+                chars.swap(i, i + 1);
+                i += 1;
+            }
+            i += 1;
+        }
+        let mut key = Key::default();
+        let mut at = 0;
+        while at < chars.len() {
+            if self.options.numeric && digit(chars[at]).is_some() {
+                let run: Vec<u32> = chars[at..].iter().map_while(|&c| digit(c)).collect();
+                at += run.len();
+                let zeros = run.iter().take_while(|&&d| d == 0).count();
+                key.primary.push(table.zero);
+                key.primary.push((run.len() - zeros) as u32);
+                key.primary.extend(&run[zeros..]);
+                key.accents.push(0);
+                key.case.push(0);
                 continue;
             }
-            let wa = primary_weight(a[ia], lang);
-            let wb = primary_weight(b[ib], lang);
-            let ord = wa.cmp(&wb);
-            if ord != Ordering::Equal {
-                return ord;
+            at = self.push_letter(&mut key, &chars, at, table);
+        }
+        match self.options.sensitivity {
+            CollationSensitivity::Base => {
+                key.accents.clear();
+                key.case.clear();
             }
-            ia += 1;
-            ib += 1;
+            CollationSensitivity::Accent => key.case.clear(),
+            CollationSensitivity::Case => key.accents.clear(),
+            CollationSensitivity::Variant => {}
         }
-        a.len().saturating_sub(ia).cmp(&b.len().saturating_sub(ib))
+        key
     }
-}
 
-fn compare_numeric_runs(a: &[char], b: &[char]) -> Ordering {
-    let mut za = 0usize;
-    while za < a.len() && a[za] == '0' {
-        za += 1;
-    }
-    let mut zb = 0usize;
-    while zb < b.len() && b[zb] == '0' {
-        zb += 1;
-    }
-    let sig_a = &a[za..];
-    let sig_b = &b[zb..];
-    sig_a.len().cmp(&sig_b.len()).then_with(|| sig_a.cmp(sig_b))
-}
-
-fn compare_accents(a: &[char], b: &[char]) -> Ordering {
-    for (&ca, &cb) in a.iter().zip(b.iter()) {
-        let wa = accent_weight(ca);
-        let wb = accent_weight(cb);
-        let ord = wa.cmp(&wb);
-        if ord != Ordering::Equal {
-            return ord;
+    /// Adds the letter at `at` with its marks, and returns where the next one starts.
+    fn push_letter(&self, key: &mut Key, chars: &[char], at: usize, table: &Table) -> usize {
+        let mut end = at + 1;
+        while chars.get(end).is_some_and(|c| self.is_mark(*c, table)) {
+            end += 1;
         }
-    }
-    Ordering::Equal
-}
+        let mut marks = chars[at + 1..end].to_vec();
+        let (mut base, mut upper) = lower(chars[at]);
+        if self.dotless_i && chars[at] == 'I' {
+            let count = marks.len();
+            marks.retain(|&m| m != '\u{307}');
+            if marks.len() == count {
+                base = 'ı';
+            }
+        }
 
-fn compare_case(a: &[char], b: &[char], upper_first: bool) -> Ordering {
-    for (&ca, &cb) in a.iter().zip(b.iter()) {
-        let ua = ca.is_uppercase();
-        let ub = cb.is_uppercase();
-        if ua != ub {
-            return if upper_first {
-                if ua {
-                    Ordering::Less
-                } else {
-                    Ordering::Greater
-                }
-            } else if ua {
-                Ordering::Greater
-            } else {
-                Ordering::Less
+        let mut found = self.letters.iter().find_map(|l| {
+            let length = l.text.len();
+            let same = l.text[0] == base
+                && chars.len() >= at + length
+                && (1..length).all(|i| lower(chars[at + i]).0 == l.text[i]);
+            (same && length > 1 && !table.marks.contains_key(&l.text[1])).then_some((l, length))
+        });
+        if let Some((letter, length)) = found {
+            // Several letters that count as one
+            let capitals = (0..length).map(|i| lower(chars[at + i]).1);
+            let case = capitals.fold(0, |sum, upper| sum * 2 + u32::from(upper));
+            let weight = Weight {
+                primary: self.place(letter.weight.primary, base),
+                ..letter.weight
             };
+            self.push(key, weight, case, (1 << length) - 1);
+            end = at + length;
+            while let Some(mark) = chars.get(end).and_then(|m| self.mark(*m, table)) {
+                key.accents.push(mark);
+                end += 1;
+            }
+            return end;
         }
+        // One letter, alone or with one of its marks
+        found = self.letters.iter().chain(&table.letters).find_map(|l| {
+            let mark = l.text.get(1).map(|m| marks.iter().position(|x| x == m));
+            (l.text[0] == base && l.text.len() <= 2 && mark != Some(None)).then_some((l, 1))
+        });
+        let mut weights = Vec::new();
+        if let Some((letter, _)) = found {
+            if let Some(mark) = letter.text.get(1) {
+                marks.retain(|m| m != mark);
+            }
+            weights.push(letter.weight);
+        } else if let Some(&(variant, letters)) = table.expansions.get(&base) {
+            let accent = if variant == 2 {
+                OWN_ACCENT + base as u32
+            } else {
+                0
+            };
+            for c in letters.chars() {
+                let mut weight = table.weights.get(&c).copied().unwrap_or_default();
+                weight.accent = accent;
+                weight.variant = u32::from(variant == 3);
+                weights.push(weight);
+            }
+        } else if let Some(mark) = self.mark(base, table) {
+            key.accents.push(mark);
+        } else {
+            let outside = Weight {
+                primary: OUTSIDE_TABLE + base as u32,
+                ..Weight::default()
+            };
+            weights.push(table.weights.get(&base).copied().unwrap_or(outside));
+        }
+        if weights.is_empty() {
+            upper = false;
+        }
+        for mut weight in weights {
+            weight.primary = self.place(weight.primary, base);
+            self.push(key, weight, u32::from(upper), 1);
+        }
+        key.accents
+            .extend(marks.iter().filter_map(|&m| self.mark(m, table)));
+        end
     }
-    Ordering::Equal
+
+    fn push(&self, key: &mut Key, weight: Weight, case: u32, all_upper: u32) {
+        let case = if self.options.upper_first {
+            all_upper - case
+        } else {
+            case
+        };
+        key.primary.push(weight.primary);
+        key.accents.push(0);
+        if weight.accent > 0 {
+            key.accents.push(weight.accent);
+        }
+        key.case.push(weight.variant * 16 + case);
+    }
+
+    /// Whether `c` belongs to the letter before it.
+    fn is_mark(&self, c: char, table: &Table) -> bool {
+        table.marks.contains_key(&c) && !self.letters.iter().any(|l| l.text == [c])
+    }
+
+    fn mark(&self, c: char, table: &Table) -> Option<u32> {
+        let own = self.marks.iter().find(|(m, _)| *m == c).map(|(_, w)| *w);
+        own.or_else(|| table.marks.get(&c).copied())
+    }
+
+    /// Puts the scripts of the language first.
+    fn place(&self, primary: u32, c: char) -> u32 {
+        if primary < table().first_letter {
+            return primary;
+        }
+        let script = Script::of(c);
+        let first = self.first_scripts.iter().position(|s| *s == script);
+        let place = first.map_or(script as u32 + 4, |place| place as u32 + 1);
+        place * PER_SCRIPT + primary
+    }
 }
 
-fn fold_base_char(ch: char) -> char {
-    match ch {
-        'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' | 'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'Ā' | 'ā' => {
-            'a'
+/// What a string is compared by.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct Key {
+    primary: Vec<u32>,
+    /// For each letter 0, and then its accents.
+    accents: Vec<u32>,
+    case: Vec<u32>,
+}
+
+#[derive(Copy, Clone, Debug, Default)]
+struct Weight {
+    primary: u32,
+    /// What makes the letter differ like an accent, or 0.
+    accent: u32,
+    /// What makes the letter differ like upper case, or 0.
+    variant: u32,
+}
+
+#[derive(Clone, Debug)]
+struct Letter {
+    /// Lower case and decomposed: one or more letters, or a letter and a mark.
+    text: Vec<char>,
+    weight: Weight,
+}
+
+/// Letters of the shared order are this far from each other, so that others fit between them.
+const STEP: u32 = 64;
+/// Weights of the characters that are not in the tables start here.
+const OUTSIDE_TABLE: u32 = 1 << 20;
+/// More than every weight without the place of its script.
+const PER_SCRIPT: u32 = 1 << 23;
+/// Accents that are part of a letter come after all marks.
+const OWN_ACCENT: u32 = 10_000;
+
+/// Groups of characters, in the order in which they follow each other.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Script {
+    Latin,
+    Greek,
+    Cyrillic,
+    Hebrew,
+    Arabic,
+    Devanagari,
+    Thai,
+    Other,
+    Hangul,
+    Kana,
+    Han,
+}
+
+impl Script {
+    fn of(c: char) -> Script {
+        match c as u32 {
+            0..=0x2FF | 0x1E00..=0x1EFF => Script::Latin,
+            0x370..=0x3FF | 0x1F00..=0x1FFF => Script::Greek,
+            0x400..=0x52F => Script::Cyrillic,
+            0x590..=0x5FF => Script::Hebrew,
+            0x600..=0x6FF => Script::Arabic,
+            0x900..=0x97F => Script::Devanagari,
+            0xE00..=0xE7F => Script::Thai,
+            0x1100..=0x11FF | 0x3130..=0x318F | 0xAC00..=0xD7FF => Script::Hangul,
+            0x3040..=0x30FF => Script::Kana,
+            0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x3FFFF => Script::Han,
+            _ => Script::Other,
         }
-        'Ç' | 'ç' | 'Ć' | 'ć' | 'Č' | 'č' => 'c',
-        'Ď' | 'ď' | 'Đ' | 'đ' => 'd',
-        'È' | 'É' | 'Ê' | 'Ë' | 'è' | 'é' | 'ê' | 'ë' | 'Ē' | 'ē' | 'Ě' | 'ě' => 'e',
-        'Ğ' | 'ğ' => 'g',
-        'Ì' | 'Í' | 'Î' | 'Ï' | 'ì' | 'í' | 'î' | 'ï' | 'Ī' | 'ī' | 'İ' | 'ı' => 'i',
-        'Ł' | 'ł' => 'l',
-        'Ñ' | 'ñ' | 'Ń' | 'ń' | 'Ň' | 'ň' => 'n',
-        'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' | 'Ø' | 'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'Ō' | 'ō' => {
-            'o'
-        }
-        'Ř' | 'ř' => 'r',
-        'Ś' | 'ś' | 'Š' | 'š' | 'Ş' | 'ş' | 'ß' => 's',
-        'Ť' | 'ť' => 't',
-        'Ù' | 'Ú' | 'Û' | 'Ü' | 'ù' | 'ú' | 'û' | 'ü' | 'Ū' | 'ū' | 'Ů' | 'ů' => 'u',
-        'Ý' | 'ý' | 'ÿ' => 'y',
-        'Ź' | 'ź' | 'Ż' | 'ż' | 'Ž' | 'ž' => 'z',
-        other => other.to_lowercase().next().unwrap_or(other),
     }
 }
 
-/// Primary collation weight supporting locale-tailored Latin ordering (e.g. Swedish `å, ä, ö`
-/// after `z`, Spanish `ñ` after `n`).
-fn primary_weight(ch: char, lang: &str) -> u32 {
-    if lang == "sv" || lang == "fi" {
-        match ch {
-            'Å' | 'å' => return ('z' as u32) * 10 + 1,
-            'Ä' | 'ä' => return ('z' as u32) * 10 + 2,
-            'Ö' | 'ö' => return ('z' as u32) * 10 + 3,
-            _ => {}
-        }
+fn first_scripts(script: &str) -> &'static [Script] {
+    match script {
+        "Grek" => &[Script::Greek],
+        "Cyrl" => &[Script::Cyrillic],
+        "Hebr" => &[Script::Hebrew],
+        "Arab" => &[Script::Arabic],
+        "Deva" => &[Script::Devanagari],
+        "Thai" => &[Script::Thai],
+        "Hans" | "Hant" => &[Script::Han],
+        "Jpan" => &[Script::Latin, Script::Kana, Script::Han],
+        "Kore" => &[Script::Hangul, Script::Han],
+        _ => &[],
     }
-    if lang == "es" && matches!(ch, 'Ñ' | 'ñ') {
-        return ('n' as u32) * 10 + 5;
-    }
-    (fold_base_char(ch) as u32) * 10
 }
 
-fn accent_weight(ch: char) -> u32 {
-    let base = fold_base_char(ch);
-    let low = ch.to_lowercase().next().unwrap_or(ch);
-    if low == base { 0 } else { low as u32 }
+/// The letters that a language has beside those of the shared order, after CLDR.
+fn rules(language: &str, script: &str) -> &'static str {
+    match language {
+        "sv" => "&d<<đ&y<<ü&þ<å<ä<<æ<ö<<ø",
+        "fi" => "&d<<đ&y<<ü&þ<å<ä<<æ<ö<<ø",
+        "da" | "nb" | "nn" | "no" => "&d<<đ&y<<ü&þ<æ<<ä<ø<<ö<å<<aa",
+        "is" => "&a<á&d<<đ<ð&e<é&i<í&o<ó&u<ú&y<ý&þ<æ<<ä<ö<<ø<å",
+        "et" => "&s<š<z<ž&w<õ<ä<ö<ü",
+        "pl" => "&a<ą&c<ć&e<ę&l<ł&n<ń&o<ó&s<ś&z<ź<ż",
+        "cs" => "&c<č&h<ch&r<ř&s<š&z<ž",
+        "sk" => "&a<ä&c<č&h<ch&o<ô&s<š&z<ž",
+        "hu" => "&c<cs&d<dz<dzs&g<gy&l<ly&n<ny&o<ö<<ő&s<sz&t<ty&u<ü<<ű&z<zs",
+        "ro" => "&a<ă<â&i<î&s<ș<<ş&t<ț<<ţ",
+        "hr" | "bs" => "&c<č<ć&d<dž<đ&l<lj&n<nj&s<š&z<ž",
+        "sr" if script == "Cyrl" => "&и<<й",
+        "sr" => "&c<č<ć&d<dž<đ&l<lj&n<nj&s<š&z<ž",
+        "sl" => "&c<č<ć&d<đ&s<š&z<ž",
+        "lt" => "&\u{328}<\u{307}&c<č&i<<y&s<š&z<ž",
+        "lv" => "&a<ā&c<č&e<ē&g<ģ&i<y<ī&u<ū&k<ķ&l<ļ&n<ņ&r<ŗ&s<š&z<ž",
+        "tr" => "&c<ç&g<ğ&h<ı&o<ö&s<ş&u<ü",
+        "az" => "&c<ç&e<ə&g<ğ&h<x<ı&k<q&o<ö&s<ş&u<ü&v<w",
+        "vi" => "&\u{300}<\u{309}<\u{303}<\u{301}<\u{323}&a<ă<â&d<đ&e<ê&o<ô<ơ&u<ư",
+        "es" | "gl" => "&n<ñ",
+        "uk" => "&г<ґ&і<ї",
+        "ar" => "&ء<<أ<<ؤ<<إ<<ئ<<ا<آ&ة<<ت&ى<<ي",
+        "fa" => "&ء<آ<ا<ء<<أ<<ؤ<<ئ&ک<<ك&و<ه<<ة&ی<<ي",
+        "ur" => "&ا<<أ<آ&ت<ٹ<ث&د<ڈ<ذ&ر<ڑ<ز&و<<ؤ<ہ<ھ<ۃ<ء<ی<<ئ<ے",
+        "hi" | "mr" => "&ॐ<\u{902}<<\u{901}<\u{903}",
+        "sq" => "&c<ç&d<dh&e<ë&g<gj&l<ll&n<nj&r<rr&s<sh&t<th&x<xh&z<zh",
+        _ => "",
+    }
+}
+
+/// The tables of the shared order, by character.
+struct Table {
+    weights: HashMap<char, Weight>,
+    /// Composed characters that are letters of their own.
+    letters: Vec<Letter>,
+    marks: HashMap<char, u32>,
+    expansions: HashMap<char, (u32, &'static str)>,
+    /// Weight of the digit zero, and of the first letter.
+    zero: u32,
+    first_letter: u32,
+}
+
+fn table() -> &'static Table {
+    static TABLE: OnceLock<Table> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut weights = HashMap::new();
+        let mut letters = Vec::new();
+        for (i, line) in ORDER.iter().flat_map(|l| l.split('\n')).enumerate() {
+            let mut weight = Weight {
+                primary: (i as u32 + 1) * STEP,
+                ..Weight::default()
+            };
+            let mut own = 0;
+            for c in line.chars() {
+                if c == '\t' {
+                    weight.accent = OWN_ACCENT + own;
+                    continue;
+                }
+                weight.variant = if weight.accent > 0 { 0 } else { own };
+                let text = decompose_char(c);
+                if text.is_some() {
+                    letters.push(Letter {
+                        text: decompose(c.encode_utf8(&mut [0; 4])),
+                        weight,
+                    });
+                } else {
+                    weights.insert(c, weight);
+                }
+                weight.accent = 0;
+                own += 1;
+            }
+        }
+        let marks = MARKS.iter().flat_map(|l| l.chars()).enumerate();
+        let expansions = EXPANSIONS
+            .iter()
+            .flat_map(|l| l.split(' '))
+            .filter_map(|entry| {
+                let mut chars = entry.chars();
+                Some((chars.next()?, (chars.next()?.to_digit(10)?, chars.as_str())))
+            });
+        let primary = |c: char| weights.get(&c).map_or(0, |w: &Weight| w.primary);
+        let (zero, first_letter) = (primary('0'), primary('a'));
+        Table {
+            weights,
+            letters,
+            // Far enough from each other for the order of Vietnamese
+            marks: marks.map(|(i, c)| (c, (i as u32 + 1) * 8)).collect(),
+            expansions: expansions.collect(),
+            zero,
+            first_letter,
+        }
+    })
+}
+
+/// Lower case, and whether that changed anything.
+fn lower(c: char) -> (char, bool) {
+    let low = c.to_lowercase().next().unwrap_or(c);
+    (low, low != c)
+}
+
+/// The value of a digit of the scripts in the tables.
+fn digit(c: char) -> Option<u32> {
+    let zero = match c {
+        '0'..='9' => '0',
+        '\u{660}'..='\u{669}' => '\u{660}',
+        '\u{6f0}'..='\u{6f9}' => '\u{6f0}',
+        '\u{966}'..='\u{96f}' => '\u{966}',
+        '\u{e50}'..='\u{e59}' => '\u{e50}',
+        _ => return None,
+    };
+    Some(c as u32 - zero as u32)
+}
+
+fn decompose_char(c: char) -> Option<&'static str> {
+    static TABLE: OnceLock<HashMap<char, &'static str>> = OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        let entry = |line: &'static str| {
+            let first = line.chars().next()?;
+            Some((first, &line[first.len_utf8()..]))
+        };
+        DECOMPOSITIONS
+            .iter()
+            .flat_map(|l| l.split(' '))
+            .filter_map(entry)
+            .collect()
+    });
+    if c.is_ascii() {
+        return None;
+    }
+    table.get(&c).copied()
+}
+
+/// Takes composed letters apart, and puts the parts of Hangul syllables together.
+fn decompose(text: &str) -> Vec<char> {
+    let mut out: Vec<char> = Vec::with_capacity(text.len());
+    for c in text.chars() {
+        if let Some(parts) = decompose_char(c) {
+            out.extend(parts.chars());
+            continue;
+        }
+        let last = out.last().map_or(0, |&c| c as u32);
+        let code = c as u32;
+        let syllable = match code {
+            // A vowel after a leading consonant
+            0x1161..=0x1175 if (0x1100..=0x1112).contains(&last) => {
+                0xAC00 + ((last - 0x1100) * 21 + code - 0x1161) * 28
+            }
+            // A final consonant after a syllable without one
+            0x11A8..=0x11C2 if (0xAC00..=0xD7A3).contains(&last) && (last - 0xAC00) % 28 == 0 => {
+                last + code - 0x11A7
+            }
+            _ => 0,
+        };
+        match char::from_u32(syllable) {
+            Some(syllable) if syllable != '\0' => *out.last_mut().unwrap() = syllable,
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -319,5 +636,60 @@ mod tests {
         let de = Collator::new(&Locale::parse("de").unwrap());
         assert_eq!(sv.compare("z", "ö"), Ordering::Less);
         assert_eq!(de.compare("ö", "z"), Ordering::Less);
+    }
+
+    fn compare(locale: &str, options: CollatorOptions, a: &str, b: &str) -> Ordering {
+        let collator = Collator::with_options(&Locale::parse(locale).unwrap(), options);
+        let order = collator.compare(a, b);
+        assert_eq!(collator.compare(b, a), order.reverse(), "{} {}", a, b);
+        order
+    }
+
+    #[test]
+    fn decomposed_letters_are_the_same_as_composed_ones() {
+        let options = CollatorOptions::default();
+        for (locale, composed, parts) in [
+            ("en", "caf\u{e9}", "cafe\u{301}"),
+            ("sv", "\u{c5}ngstr\u{f6}m", "A\u{30a}ngstro\u{308}m"),
+            ("vi", "\u{1ec7}", "e\u{323}\u{302}"),
+            ("ru", "\u{439}", "\u{438}\u{306}"),
+            (
+                "ko",
+                "\u{d55c}\u{ae00}",
+                "\u{1112}\u{1161}\u{11ab}\u{1100}\u{1173}\u{11af}",
+            ),
+        ] {
+            assert_eq!(compare(locale, options, composed, parts), Ordering::Equal, "{}", locale);
+        }
+        assert_eq!(compare("en", options, "cafe\u{301} a", "caf\u{e9} b"), Ordering::Less);
+    }
+
+    #[test]
+    fn leading_zeros_do_not_mix_with_accents() {
+        let options = CollatorOptions::default().numeric(true);
+        assert_eq!(compare("en", options, "01e", "01é"), Ordering::Less);
+        assert_eq!(compare("en", options, "1e", "01e"), Ordering::Equal);
+        assert_eq!(compare("en", options, "1e", "01é"), Ordering::Less);
+        assert_eq!(compare("en", options, "a9", "a10"), Ordering::Less);
+        assert_eq!(compare("ar", options, "٩", "١٠"), Ordering::Less);
+        assert_eq!(compare("en", options, "9".repeat(50).as_str(), "1"), Ordering::Greater);
+    }
+
+    #[test]
+    fn sensitivity_and_case_order() {
+        let with = |s| CollatorOptions::default().sensitivity(s);
+        let equal = |s, a, b| compare("en", with(s), a, b) == Ordering::Equal;
+        assert!(equal(CollationSensitivity::Base, "æ", "AE"));
+        assert!(equal(CollationSensitivity::Accent, "a", "A"));
+        assert!(!equal(CollationSensitivity::Accent, "a", "á"));
+        assert!(equal(CollationSensitivity::Case, "a", "á"));
+        assert!(!equal(CollationSensitivity::Case, "a", "A"));
+        assert!(!equal(CollationSensitivity::Variant, "a", "A"));
+        let options = CollatorOptions::default();
+        assert_eq!(compare("en", options, "a", "A"), Ordering::Less);
+        assert_eq!(compare("en-u-kf-upper", options, "", ""), Ordering::Equal);
+        let upper = Collator::new(&Locale::parse("en-u-kf-upper").unwrap());
+        assert_eq!(upper.compare("a", "A"), Ordering::Greater);
+        assert_eq!(upper.compare("A", "b"), Ordering::Less);
     }
 }
