@@ -699,4 +699,48 @@ mod tests {
         assert_eq!(fr.select_int(1), PluralCategory::One);
         assert_eq!(fr.select_int(2), PluralCategory::Other);
     }
+
+    #[test]
+    fn rules_of_more_languages() {
+        let check = |lang: &str, rule_type, want: PluralCategory, numbers: &[&str]| {
+            let rules = PluralRules::new(&Locale::parse(lang).unwrap(), rule_type);
+            for n in numbers {
+                let got = rules.select(PluralOperands::from_decimal_str(n));
+                assert_eq!(got, want, "{} {}", lang, n);
+            }
+        };
+        let cardinal = PluralRuleType::Cardinal;
+        check("da", cardinal, PluralCategory::One, &["1", "0.1", "1.5"]);
+        check("da", cardinal, PluralCategory::Other, &["0", "2", "2.0"]);
+        check("is", cardinal, PluralCategory::One, &["1", "21", "101"]);
+        check("is", cardinal, PluralCategory::Other, &["11", "111", "2"]);
+        check("mk", cardinal, PluralCategory::One, &["1", "21"]);
+        check("fil", cardinal, PluralCategory::One, &["1", "5", "100"]);
+        check("fil", cardinal, PluralCategory::Other, &["4", "6", "9"]);
+        check("br", cardinal, PluralCategory::Two, &["2", "22"]);
+        check("br", cardinal, PluralCategory::Few, &["3", "9", "29"]);
+        check("mt", cardinal, PluralCategory::Many, &["11", "19"]);
+        check("hu", cardinal, PluralCategory::One, &["1", "1.0"]);
+        check("kn", cardinal, PluralCategory::One, &["0", "0.5", "1"]);
+        let ordinal = PluralRuleType::Ordinal;
+        check("az", ordinal, PluralCategory::Few, &["3", "4", "100"]);
+        check("kk", ordinal, PluralCategory::Many, &["6", "9", "10"]);
+        check("ka", ordinal, PluralCategory::Many, &["0", "2", "20"]);
+        check("sq", ordinal, PluralCategory::Many, &["4", "24"]);
+        check("mr", ordinal, PluralCategory::Two, &["2", "3"]);
+    }
+
+    #[test]
+    fn ranges_of_more_languages() {
+        let range = |lang: &str, a: i64, b: i64| {
+            PluralRules::new(&Locale::parse(lang).unwrap(), PluralRuleType::Cardinal)
+                .select_range(PluralOperands::from_int(a), PluralOperands::from_int(b))
+        };
+        assert_eq!(range("ru", 1, 2), PluralCategory::Few);
+        assert_eq!(range("da", 0, 1), PluralCategory::One);
+        assert_eq!(range("fr", 0, 1), PluralCategory::One);
+        assert_eq!(range("en", 0, 1), PluralCategory::Other);
+        assert_eq!(range("ga", 3, 4), PluralCategory::Few);
+        assert_eq!(range("sl", 101, 102), PluralCategory::Two);
+    }
 }

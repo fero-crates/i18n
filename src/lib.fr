@@ -7,12 +7,12 @@
 //!   #35 likely subtags (`zh-TW` → `zh-Hant-TW`), writing direction (`Ltr` / `Rtl`), HTTP
 //!   `Accept-Language` negotiation, and CLDR fallback chains.
 //! - **CLDR [`plural::PluralRules`]**: Exact UTS #35 operands (`n, i, v, w, f, t, e`) for cardinal,
-//!   ordinal, and range plural rules across global language families (English, Chinese, French,
-//!   Russian, Polish, Arabic, Hebrew, etc.).
+//!   ordinal, and range plural rules of the languages in CLDR.
 //! - **Locale-Aware Formatters**: [`format::NumberFormatter`] (decimal, percent, currency, compact,
 //!   unit, Indian 3+2 grouping, numbering systems), [`format::DateTimeFormatter`],
 //!   [`format::RelativeTimeFormatter`], [`format::ListFormatter`], [`format::DisplayNames`], and
-//!   [`format::Collator`].
+//!   [`format::Collator`]. There is data for 41 languages: see
+//!   [`data::StaticDataProvider::has_locale`].
 //! - **Mozilla Fluent (`.ftl`) Engine**: Multi-dimensional select expressions, reusable terms with
 //!   grammatical attributes (`-brand.gender`), UI message attributes (`.tooltip`), built-in and
 //!   custom functions, BiDi isolation, and graceful error recovery.
