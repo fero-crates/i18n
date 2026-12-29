@@ -1,9 +1,18 @@
-//! Pluggable [`LocaleDataProvider`] trait and compact built-in CLDR data tables covering major
-//! global locales with zero external files or heap allocations.
+//! Pluggable [`LocaleDataProvider`] trait and built-in CLDR data for 41 languages and their
+//! regions, with no external files.
+//!
+//! For a language without data dates are written as `2024-03-05`, relative times as `-5 min`, and
+//! lists with commas: nothing that could be taken for something else, and no English words.
+//! [`StaticDataProvider::has_locale`] tells whether there is data.
 
 use std::collections::HashMap;
 
-use crate::locale::Locale;
+use crate::{
+    cldr::{self, LocaleData},
+    format::{CompactDisplay, DateStyle, TimeStyle},
+    locale::Locale,
+    plural::PluralCategory,
+};
 
 /// Numeric formatting symbols and grouping conventions for a locale.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -79,7 +88,8 @@ pub struct CurrencyMeta {
 /// Localized calendar names and date/time formatting patterns.
 ///
 /// Pattern placeholders: `{YYYY}`, `{YY}`, `{MMMM}`, `{MMM}`, `{MM}`, `{M}`, `{DD}`, `{D}`,
-/// `{EEEE}`, `{EEE}`, `{HH}`, `{H}`, `{hh}`, `{h}`, `{mm}`, `{ss}`, `{a}`, `{tz}`.
+/// `{EEEE}`, `{EEE}`, `{HH}`, `{H}`, `{hh}`, `{h}`, `{K}` (0 to 11), `{mm}`, `{m}`, `{ss}`, `{s}`,
+/// `{a}`, `{tz}`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DateTimeSymbols {
     /// Full month names indexed `0 = January .. 11 = December`.
@@ -171,6 +181,108 @@ pub struct ListPatterns {
     pub end: String,
 }
 
+/// A text for each plural category.
+///
+/// # Examples
+///
+/// ```fero
+/// use i18n::{data::PluralForms, plural::PluralCategory};
+///
+/// let forms = PluralForms::new("{0} дней").with(PluralCategory::One, "{0} день");
+/// assert_eq!(forms.get(PluralCategory::One), "{0} день");
+/// assert_eq!(forms.get(PluralCategory::Many), "{0} дней");
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluralForms {
+    other: String,
+    /// Zero, one, two, few, many.
+    special: [Option<String>; 5],
+}
+
+impl PluralForms {
+    /// The same text for all categories.
+    pub fn new(other: impl Into<String>) -> PluralForms {
+        PluralForms {
+            other: other.into(),
+            special: [None, None, None, None, None],
+        }
+    }
+
+    /// Sets the text of a category.
+    pub fn with(mut self, category: PluralCategory, text: impl Into<String>) -> PluralForms {
+        match PluralForms::index(category) {
+            Some(i) => self.special[i] = Some(text.into()),
+            None => self.other = text.into(),
+        }
+        self
+    }
+
+    /// The text for a category.
+    pub fn get(&self, category: PluralCategory) -> &str {
+        PluralForms::index(category)
+            .and_then(|i| self.special[i].as_deref())
+            .unwrap_or(&self.other)
+    }
+
+    fn index(category: PluralCategory) -> Option<usize> {
+        match category {
+            PluralCategory::Zero => Some(0),
+            PluralCategory::One => Some(1),
+            PluralCategory::Two => Some(2),
+            PluralCategory::Few => Some(3),
+            PluralCategory::Many => Some(4),
+            PluralCategory::Other => None,
+        }
+    }
+
+    /// Six texts in the order of the categories; an empty one is the same as the last.
+    fn from_texts(texts: &[&str]) -> PluralForms {
+        let mut out = PluralForms::new(texts.get(5).or(texts.first()).copied().unwrap_or(""));
+        if texts.len() > 5 {
+            for (to, text) in out.special.iter_mut().zip(texts.iter()) {
+                if !text.is_empty() {
+                    *to = Some(text.to_string());
+                }
+            }
+        }
+        out
+    }
+}
+
+/// How large numbers from `threshold` on are shortened.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CompactPattern {
+    /// Minimum absolute magnitude for which this pattern applies.
+    pub threshold: f64,
+    /// Divisor applied to obtain the number that is shown.
+    pub divisor: f64,
+    /// The text after the number, by the number's plural category (`" million"`, `" millions"`).
+    pub suffix: PluralForms,
+    /// What is written instead of the number 1 and the suffix (`"mille"` in French).
+    pub alone: Option<String>,
+}
+
+/// Where signs, symbols and separators go in a locale.
+///
+/// In the patterns `0` stands for the number, `¤` for the currency and `-` for the sign.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NumberPatterns {
+    /// Digits needed before the first group separator: with 2, `1234` but `12.345`.
+    pub min_grouping_digits: usize,
+    /// Percentage (`"0%"`, `"0 %"`, `"%0"`).
+    pub percent: String,
+    /// Amount of money (`"¤0"`, `"0 ¤"`).
+    pub currency: String,
+    /// Negative amount (`"-¤0"`, `"¤ -0"`).
+    pub currency_negative: String,
+    /// Negative amount in accounting (`"(¤0)"`).
+    pub currency_accounting: String,
+    /// Decimal separator for money, where it is not that of other numbers.
+    pub currency_decimal: Option<String>,
+    /// Digit grouping separator for money, where it is not that of other numbers.
+    pub currency_group: Option<String>,
+}
+
 /// Kind of list joining semantics.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ListType {
@@ -184,8 +296,11 @@ pub enum ListType {
 
 /// Trait providing locale-specific CLDR formatting data.
 ///
-/// [`StaticDataProvider`] ships compact built-in data for ~35 major global locales directly in
-/// the binary, while [`CustomDataProvider`] lets applications override or add locales at runtime.
+/// [`StaticDataProvider`] ships built-in data for 41 languages directly in the binary, while
+/// [`CustomDataProvider`] lets applications override or add locales at runtime.
+///
+/// The methods with a default implementation refine what the others say. A provider that returns
+/// `None` from them gets its formats from the others.
 pub trait LocaleDataProvider {
     /// Returns numeric formatting symbols for `locale`.
     fn number_symbols(&self, locale: &Locale) -> NumberSymbols;
@@ -213,1884 +328,534 @@ pub trait LocaleDataProvider {
 
     /// Returns localized display name for an ISO 4217 currency code in `locale`.
     fn currency_name(&self, locale: &Locale, code: &str) -> Option<String>;
+
+    /// Returns where signs and symbols go. `None`: as the flags of [`NumberSymbols`] say.
+    fn number_patterns(&self, _locale: &Locale) -> Option<NumberPatterns> {
+        None
+    }
+
+    /// Returns the symbol of a currency in `locale`: `"$"` for `USD` in the United States, but
+    /// `"US$"` in Canada. `None`: that of [`StaticDataProvider::currency_meta`].
+    fn currency_symbol(&self, _locale: &Locale, _code: &str) -> Option<String> {
+        None
+    }
+
+    /// Returns compact notation with plural forms, from the largest threshold to the smallest.
+    /// `None`: that of [`LocaleDataProvider::compact_rules`].
+    fn compact_patterns(
+        &self,
+        _locale: &Locale,
+        _display: CompactDisplay,
+    ) -> Option<Vec<CompactPattern>> {
+        None
+    }
+
+    /// Returns the templates with `{0}` for a measurement unit such as `"kilometer"`. `None`: the
+    /// international symbol, if there is one.
+    fn unit_forms(&self, _locale: &Locale, _unit: &str) -> Option<PluralForms> {
+        None
+    }
+
+    /// Returns the templates with `{0}` for times in the past or future. `None`: the two forms of
+    /// [`LocaleDataProvider::relative_unit`].
+    fn relative_forms(
+        &self,
+        _locale: &Locale,
+        _unit: RelativeUnit,
+        _past: bool,
+    ) -> Option<PluralForms> {
+        None
+    }
+
+    /// Returns the time pattern for a 12-hour or 24-hour clock, whatever the locale prefers.
+    /// `None`: the pattern of [`DateTimeSymbols`] with the hour changed.
+    fn clock_pattern(&self, _locale: &Locale, _style: TimeStyle, _hour12: bool) -> Option<String> {
+        None
+    }
+
+    /// Returns the pattern joining `{date}` and `{time}` after a date of the given style. `None`:
+    /// that of [`DateTimeSymbols`].
+    fn datetime_join(&self, _locale: &Locale, _style: DateStyle) -> Option<String> {
+        None
+    }
 }
 
-/// Built-in zero-allocation CLDR data provider covering major global locales.
+/// Built-in CLDR data provider covering major global locales.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct StaticDataProvider;
 
 impl StaticDataProvider {
+    /// Whether there is data for the language of `locale`. Without it numbers, dates and relative
+    /// times are written in a neutral form, and names in English.
+    ///
+    /// # Examples
+    ///
+    /// ```fero
+    /// use i18n::{Locale, data::StaticDataProvider};
+    ///
+    /// assert!(StaticDataProvider::has_locale(&Locale::parse("pt-AO").unwrap()));
+    /// assert!(!StaticDataProvider::has_locale(&Locale::parse("is").unwrap()));
+    /// ```
+    pub fn has_locale(locale: &Locale) -> bool {
+        Table::find(locale).is_some()
+    }
+
     /// Looks up ISO 4217 metadata (symbol, narrow symbol, default fraction digits) for a currency
     /// code such as `"USD"`, `"CNY"`, `"EUR"`, or `"JPY"`.
     pub fn currency_meta(code: &str) -> CurrencyMeta {
-        match code.to_ascii_uppercase().as_str() {
-            "USD" => CurrencyMeta {
-                symbol: "$",
-                narrow: "$",
-                fraction_digits: 2,
-            },
-            "EUR" => CurrencyMeta {
-                symbol: "€",
-                narrow: "€",
-                fraction_digits: 2,
-            },
-            "GBP" => CurrencyMeta {
-                symbol: "£",
-                narrow: "£",
-                fraction_digits: 2,
-            },
-            "CNY" => CurrencyMeta {
-                symbol: "¥",
-                narrow: "¥",
-                fraction_digits: 2,
-            },
-            "JPY" => CurrencyMeta {
-                symbol: "¥",
-                narrow: "¥",
-                fraction_digits: 0,
-            },
-            "KRW" => CurrencyMeta {
-                symbol: "₩",
-                narrow: "₩",
-                fraction_digits: 0,
-            },
-            "TWD" => CurrencyMeta {
-                symbol: "NT$",
-                narrow: "$",
-                fraction_digits: 2,
-            },
-            "HKD" => CurrencyMeta {
-                symbol: "HK$",
-                narrow: "$",
-                fraction_digits: 2,
-            },
-            "INR" => CurrencyMeta {
-                symbol: "₹",
-                narrow: "₹",
-                fraction_digits: 2,
-            },
-            "RUB" => CurrencyMeta {
-                symbol: "₽",
-                narrow: "₽",
-                fraction_digits: 2,
-            },
-            "CHF" => CurrencyMeta {
-                symbol: "CHF",
-                narrow: "CHF",
-                fraction_digits: 2,
-            },
-            "CAD" => CurrencyMeta {
-                symbol: "CA$",
-                narrow: "$",
-                fraction_digits: 2,
-            },
-            "AUD" => CurrencyMeta {
-                symbol: "A$",
-                narrow: "$",
-                fraction_digits: 2,
-            },
-            "NZD" => CurrencyMeta {
-                symbol: "NZ$",
-                narrow: "$",
-                fraction_digits: 2,
-            },
-            "SGD" => CurrencyMeta {
-                symbol: "S$",
-                narrow: "$",
-                fraction_digits: 2,
-            },
-            "BRL" => CurrencyMeta {
-                symbol: "R$",
-                narrow: "R$",
-                fraction_digits: 2,
-            },
-            "MXN" => CurrencyMeta {
-                symbol: "MX$",
-                narrow: "$",
-                fraction_digits: 2,
-            },
-            "TRY" => CurrencyMeta {
-                symbol: "₺",
-                narrow: "₺",
-                fraction_digits: 2,
-            },
-            "VND" => CurrencyMeta {
-                symbol: "₫",
-                narrow: "₫",
-                fraction_digits: 0,
-            },
-            "THB" => CurrencyMeta {
-                symbol: "฿",
-                narrow: "฿",
-                fraction_digits: 2,
-            },
-            "IDR" => CurrencyMeta {
-                symbol: "Rp",
-                narrow: "Rp",
-                fraction_digits: 0,
-            },
-            "PLN" => CurrencyMeta {
-                symbol: "zł",
-                narrow: "zł",
-                fraction_digits: 2,
-            },
-            "SEK" | "NOK" | "DKK" => CurrencyMeta {
-                symbol: "kr",
-                narrow: "kr",
-                fraction_digits: 2,
-            },
-            "ILS" => CurrencyMeta {
-                symbol: "₪",
-                narrow: "₪",
-                fraction_digits: 2,
-            },
-            "SAR" => CurrencyMeta {
-                symbol: "SAR",
-                narrow: "SAR",
-                fraction_digits: 2,
-            },
-            "AED" => CurrencyMeta {
-                symbol: "AED",
-                narrow: "AED",
-                fraction_digits: 2,
-            },
-            "KWD" => CurrencyMeta {
-                symbol: "KWD",
-                narrow: "KWD",
-                fraction_digits: 3,
-            },
-            "BHD" => CurrencyMeta {
-                symbol: "BHD",
-                narrow: "BHD",
-                fraction_digits: 3,
-            },
-            "OMR" => CurrencyMeta {
-                symbol: "OMR",
-                narrow: "OMR",
-                fraction_digits: 3,
-            },
-            "UAH" => CurrencyMeta {
-                symbol: "₴",
-                narrow: "₴",
-                fraction_digits: 2,
-            },
-            "CZK" => CurrencyMeta {
-                symbol: "Kč",
-                narrow: "Kč",
-                fraction_digits: 2,
-            },
-            "HUF" => CurrencyMeta {
-                symbol: "Ft",
-                narrow: "Ft",
-                fraction_digits: 0,
-            },
-            "PHP" => CurrencyMeta {
-                symbol: "₱",
-                narrow: "₱",
-                fraction_digits: 2,
-            },
-            "MYR" => CurrencyMeta {
-                symbol: "RM",
-                narrow: "RM",
-                fraction_digits: 2,
-            },
-            "ZAR" => CurrencyMeta {
-                symbol: "R",
-                narrow: "R",
-                fraction_digits: 2,
-            },
-            _ => CurrencyMeta {
-                symbol: "",
-                narrow: "",
-                fraction_digits: 2,
-            },
+        let code = code.to_ascii_uppercase();
+        let (symbol, narrow) = match code.as_str() {
+            "USD" => ("$", "$"),
+            "EUR" => ("€", "€"),
+            "GBP" => ("£", "£"),
+            "CNY" | "JPY" => ("¥", "¥"),
+            "KRW" => ("₩", "₩"),
+            "TWD" => ("NT$", "$"),
+            "HKD" => ("HK$", "$"),
+            "INR" => ("₹", "₹"),
+            "RUB" => ("₽", "₽"),
+            "CHF" => ("CHF", "CHF"),
+            "CAD" => ("CA$", "$"),
+            "AUD" => ("A$", "$"),
+            "NZD" => ("NZ$", "$"),
+            "SGD" => ("S$", "$"),
+            "BRL" => ("R$", "R$"),
+            "MXN" => ("MX$", "$"),
+            "TRY" => ("₺", "₺"),
+            "VND" => ("₫", "₫"),
+            "THB" => ("฿", "฿"),
+            "IDR" => ("Rp", "Rp"),
+            "PLN" => ("zł", "zł"),
+            "DKK" => ("kr", "kr"),
+            "ILS" => ("₪", "₪"),
+            "SAR" => ("SAR", "SAR"),
+            "AED" => ("AED", "AED"),
+            "KWD" => ("KWD", "KWD"),
+            "BHD" => ("BHD", "BHD"),
+            "OMR" => ("OMR", "OMR"),
+            "UAH" => ("₴", "₴"),
+            "CZK" => ("Kč", "Kč"),
+            "HUF" => ("Ft", "Ft"),
+            "PHP" => ("₱", "₱"),
+            "MYR" => ("RM", "RM"),
+            "ZAR" => ("R", "R"),
+            _ => ("", ""),
+        };
+        CurrencyMeta {
+            symbol,
+            narrow,
+            fraction_digits: cldr::FRACTION_DIGITS
+                .iter()
+                .find(|(c, _)| *c == code)
+                .map_or(2, |(_, digits)| *digits),
         }
+    }
+}
+
+/// The rows of [`cldr::LOCALES`] for a locale: its own and those it inherits from.
+#[derive(Clone, Copy)]
+struct Table {
+    row: &'static LocaleData,
+}
+
+impl Table {
+    fn find(locale: &Locale) -> Option<Table> {
+        let script = locale.effective_script();
+        let language = match (locale.language(), script.as_str()) {
+            ("zh", "Hant") => "zh-Hant",
+            ("sr", "Latn") => "sr-Latn",
+            // Norwegian without a choice is Bokmål, and Nynorsk is closer to it than to nothing.
+            ("no" | "nn", _) => "nb",
+            (language, _) => language,
+        };
+        let base = cldr::LOCALES
+            .iter()
+            .position(|row| row.language == language && row.parent.is_none())?;
+        let region = locale.region().unwrap_or("");
+        let row = cldr::LOCALES[base..]
+            .iter()
+            .take_while(|row| row.language == language)
+            .find(|row| !region.is_empty() && row.regions.split(' ').any(|r| r == region))
+            .unwrap_or(&cldr::LOCALES[base]);
+        Some(Table { row })
+    }
+
+    fn parent(self) -> Option<Table> {
+        self.row.parent.map(|i| Table {
+            row: &cldr::LOCALES[i],
+        })
+    }
+
+    /// The first text that is not empty, from this row upwards.
+    fn text(self, field: fn(&'static LocaleData) -> &'static str) -> &'static str {
+        let mut at = Some(self);
+        while let Some(table) = at {
+            let text = field(table.row);
+            if !text.is_empty() {
+                return text;
+            }
+            at = table.parent();
+        }
+        ""
+    }
+
+    fn items(self, field: fn(&'static LocaleData) -> &'static str) -> Vec<&'static str> {
+        self.text(field).split('|').collect()
+    }
+
+    /// The symbols and patterns for numbers, for the digits that `locale` asks for.
+    fn numbers(self, locale: &Locale) -> Vec<&'static str> {
+        let latn = self.items(|row| row.numbers_latn);
+        let default = self.text(|row| row.digits);
+        match locale.unicode_extension("nu") {
+            Some(nu) if nu != default && latn.len() > 1 => latn,
+            _ => self.items(|row| row.numbers),
+        }
+    }
+
+    /// The item of `field` with the place of `code` in `codes`.
+    fn name(
+        self,
+        codes: &'static str,
+        code: &str,
+        field: fn(&'static LocaleData) -> &'static str,
+    ) -> Option<&'static str> {
+        let at = codes
+            .split('|')
+            .position(|c| c.eq_ignore_ascii_case(code))?;
+        self.text(field)
+            .split('|')
+            .nth(at)
+            .filter(|name| !name.is_empty())
+    }
+}
+
+/// The name of `code` in the language of `locale`, or in English when there is no data for it.
+fn display_name(
+    locale: &Locale,
+    codes: &'static str,
+    code: &str,
+    field: fn(&'static LocaleData) -> &'static str,
+) -> Option<String> {
+    let table = Table::find(locale).or_else(|| Table::find(&Locale::en_us()))?;
+    table.name(codes, code, field).map(str::to_string)
+}
+
+fn style_index(style: DateStyle) -> usize {
+    match style {
+        DateStyle::Full => 0,
+        DateStyle::Long => 1,
+        DateStyle::Medium => 2,
+        DateStyle::Short => 3,
+    }
+}
+
+fn unit_index(unit: RelativeUnit) -> usize {
+    match unit {
+        RelativeUnit::Second => 0,
+        RelativeUnit::Minute => 1,
+        RelativeUnit::Hour => 2,
+        RelativeUnit::Day => 3,
+        RelativeUnit::Week => 4,
+        RelativeUnit::Month => 5,
+        RelativeUnit::Year => 6,
+    }
+}
+
+/// `items[from..from + N]` as strings, empty where there is none.
+fn array<const N: usize>(items: &[&str], from: usize) -> [String; N] {
+    std::array::from_fn(|i| items.get(from + i).copied().unwrap_or("").to_string())
+}
+
+/// ISO 8601, for languages without data.
+fn neutral_datetime_symbols() -> DateTimeSymbols {
+    let date = "{YYYY}-{MM}-{DD}".to_string();
+    let time = "{HH}:{mm}:{ss}".to_string();
+    let weekdays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    DateTimeSymbols {
+        months_wide: std::array::from_fn(|i| format!("{:02}", i + 1)),
+        months_short: std::array::from_fn(|i| format!("{:02}", i + 1)),
+        weekdays_wide: array(&weekdays, 0),
+        weekdays_short: array(&weekdays, 0),
+        am: "AM".to_string(),
+        pm: "PM".to_string(),
+        use_24h: true,
+        date_full: date.clone(),
+        date_long: date.clone(),
+        date_medium: date.clone(),
+        date_short: date,
+        time_full: format!("{} {{tz}}", time),
+        time_long: format!("{} {{tz}}", time),
+        time_medium: time,
+        time_short: "{HH}:{mm}".to_string(),
+        datetime_join: "{date} {time}".to_string(),
+    }
+}
+
+/// `-5 min` and `+5 min`, for languages without data.
+fn neutral_relative_unit(unit: RelativeUnit) -> RelativeUnitPatterns {
+    let symbol = ["s", "min", "h", "d", "w", "m", "y"][unit_index(unit)];
+    let past = format!("-{{0}} {}", symbol);
+    let future = format!("+{{0}} {}", symbol);
+    RelativeUnitPatterns {
+        past_one: past.clone(),
+        past_other: past,
+        future_one: future.clone(),
+        future_other: future,
+        prev_word: None,
+        current_word: None,
+        next_word: None,
+        prev2_word: None,
+        next2_word: None,
     }
 }
 
 impl LocaleDataProvider for StaticDataProvider {
     fn number_symbols(&self, locale: &Locale) -> NumberSymbols {
-        let lang = locale.language();
-        let region = locale.effective_region();
         let mut s = NumberSymbols::en_us();
-
+        if let Some(table) = Table::find(locale) {
+            let items = table.numbers(locale);
+            s.decimal = items[0].to_string();
+            s.group = items[1].to_string();
+            s.percent = items[2].to_string();
+            s.primary_group_size = items[3].parse().unwrap_or(3);
+            s.secondary_group_size = items[4].parse().unwrap_or(3);
+            s.percent_space = items[6].contains(' ');
+            s.currency_prefix = items[7].starts_with('¤');
+            s.currency_space = items[7].contains(' ');
+            s.default_numbering_system = table.text(|row| row.digits).to_string();
+        }
         if let Some(nu) = locale.unicode_extension("nu") {
             s.default_numbering_system = nu.to_string();
         }
+        s
+    }
 
-        match (lang, region.as_str()) {
-            ("en", "IN") | ("hi", _) => {
-                s.secondary_group_size = 2;
-                s
-            }
-            ("de", "CH") | ("fr", "CH") | ("it", "CH") => {
-                s.decimal = ".".to_string();
-                s.group = "'".to_string();
-                s.currency_prefix = true;
-                s.currency_space = true;
-                s
-            }
-            ("de", _) => {
-                s.decimal = ",".to_string();
-                s.group = ".".to_string();
-                s.currency_prefix = false;
-                s.currency_space = true;
-                s.percent_space = true;
-                s
-            }
-            ("fr", _) => {
-                s.decimal = ",".to_string();
-                s.group = "\u{202F}".to_string();
-                s.currency_prefix = false;
-                s.currency_space = true;
-                s.percent_space = true;
-                s
-            }
-            ("es", "MX") | ("es", "US") | ("es", "PR") => {
-                s.decimal = ".".to_string();
-                s.group = ",".to_string();
-                s.currency_prefix = true;
-                s.currency_space = false;
-                s
-            }
-            ("es", _) => {
-                s.decimal = ",".to_string();
-                s.group = ".".to_string();
-                s.currency_prefix = false;
-                s.currency_space = true;
-                s
-            }
-            ("it", _) => {
-                s.decimal = ",".to_string();
-                s.group = ".".to_string();
-                s.currency_prefix = false;
-                s.currency_space = true;
-                s
-            }
-            ("pt", "BR") => {
-                s.decimal = ",".to_string();
-                s.group = ".".to_string();
-                s.currency_prefix = true;
-                s.currency_space = true;
-                s
-            }
-            ("pt", _) => {
-                s.decimal = ",".to_string();
-                s.group = "\u{00A0}".to_string();
-                s.currency_prefix = false;
-                s.currency_space = true;
-                s
-            }
-            ("nl", _) => {
-                s.decimal = ",".to_string();
-                s.group = ".".to_string();
-                s.currency_prefix = true;
-                s.currency_space = true;
-                s
-            }
-            ("ru", _)
-            | ("uk", _)
-            | ("pl", _)
-            | ("cs", _)
-            | ("sk", _)
-            | ("sv", _)
-            | ("fi", _)
-            | ("nb", _)
-            | ("no", _)
-            | ("hu", _) => {
-                s.decimal = ",".to_string();
-                s.group = "\u{00A0}".to_string();
-                s.currency_prefix = false;
-                s.currency_space = true;
-                if matches!(lang, "fi" | "sv" | "nb" | "no") {
-                    s.percent_space = true;
+    fn number_patterns(&self, locale: &Locale) -> Option<NumberPatterns> {
+        let items = Table::find(locale)?.numbers(locale);
+        Some(NumberPatterns {
+            min_grouping_digits: items[5].parse().unwrap_or(1),
+            percent: items[6].to_string(),
+            currency: items[7].to_string(),
+            currency_negative: items[8].to_string(),
+            currency_accounting: items[9].to_string(),
+            currency_decimal: (items[10] != items[0]).then(|| items[10].to_string()),
+            currency_group: (items[11] != items[1]).then(|| items[11].to_string()),
+        })
+    }
+
+    fn currency_symbol(&self, locale: &Locale, code: &str) -> Option<String> {
+        let mut at = Table::find(locale);
+        while let Some(table) = at {
+            for item in table.row.symbols.split('|') {
+                if let Some(symbol) = item.strip_prefix(code) {
+                    return Some(symbol.to_string());
                 }
-                s
             }
-            ("da", _) | ("tr", _) | ("vi", _) | ("id", _) | ("ro", _) | ("el", _) => {
-                s.decimal = ",".to_string();
-                s.group = ".".to_string();
-                if matches!(lang, "da" | "vi" | "ro" | "el") {
-                    s.currency_prefix = false;
-                    s.currency_space = true;
-                }
-                s
-            }
-            ("ar", r) => {
-                if locale.unicode_extension("nu").is_none()
-                    && matches!(r, "EG" | "SA" | "AE" | "IQ" | "KW" | "SY" | "LB" | "JO" | "OM" | "QA")
-                {
-                    s.default_numbering_system = "arab".to_string();
-                    s.decimal = "٫".to_string();
-                    s.group = "٬".to_string();
-                    s.percent = "٪".to_string();
-                } else {
-                    s.decimal = ",".to_string();
-                    s.group = ".".to_string();
-                }
-                s.currency_prefix = false;
-                s.currency_space = true;
-                s
-            }
-            ("fa", _) => {
-                if locale.unicode_extension("nu").is_none() {
-                    s.default_numbering_system = "arabext".to_string();
-                }
-                s.decimal = "٫".to_string();
-                s.group = "٬".to_string();
-                s.percent = "٪".to_string();
-                s
-            }
-            ("he", _) => {
-                s.currency_prefix = false;
-                s.currency_space = true;
-                s
-            }
-            ("zh", _) | ("ja", _) | ("ko", _) | ("th", _) => s,
-            _ => s,
+            at = table.parent();
         }
+        // The code itself: other symbols could be taken for those of another currency.
+        Some(code.to_string())
     }
 
     fn compact_rules(&self, locale: &Locale) -> Vec<CompactRule> {
-        let lang = locale.language();
-        let script = locale.effective_script();
-        match (lang, script.as_str()) {
-            ("zh", "Hant") => {
-                vec![
-                CompactRule { threshold: 1_000_000_000_000.0, divisor: 1_000_000_000_000.0, short_suffix: "兆", long_suffix: "兆" },
-                CompactRule { threshold: 100_000_000.0, divisor: 100_000_000.0, short_suffix: "億", long_suffix: "億" },
-                CompactRule { threshold: 10_000.0, divisor: 10_000.0, short_suffix: "萬", long_suffix: "萬" },
-            ]
-            }
-            ("zh", _) => {
-                vec![
-                CompactRule { threshold: 1_000_000_000_000.0, divisor: 1_000_000_000_000.0, short_suffix: "万亿", long_suffix: "万亿" },
-                CompactRule { threshold: 100_000_000.0, divisor: 100_000_000.0, short_suffix: "亿", long_suffix: "亿" },
-                CompactRule { threshold: 10_000.0, divisor: 10_000.0, short_suffix: "万", long_suffix: "万" },
-            ]
-            }
-            ("ja", _) => {
-                vec![
-                CompactRule { threshold: 1_000_000_000_000.0, divisor: 1_000_000_000_000.0, short_suffix: "兆", long_suffix: "兆" },
-                CompactRule { threshold: 100_000_000.0, divisor: 100_000_000.0, short_suffix: "億", long_suffix: "億" },
-                CompactRule { threshold: 10_000.0, divisor: 10_000.0, short_suffix: "万", long_suffix: "万" },
-            ]
-            }
-            ("ko", _) => {
-                vec![
-                CompactRule { threshold: 1_000_000_000_000.0, divisor: 1_000_000_000_000.0, short_suffix: "조", long_suffix: "조" },
-                CompactRule { threshold: 100_000_000.0, divisor: 100_000_000.0, short_suffix: "억", long_suffix: "억" },
-                CompactRule { threshold: 10_000.0, divisor: 10_000.0, short_suffix: "만", long_suffix: "만" },
-                CompactRule { threshold: 1_000.0, divisor: 1_000.0, short_suffix: "천", long_suffix: "천" },
-            ]
-            }
-            ("de", _) => {
-                vec![
-                CompactRule { threshold: 1_000_000_000_000.0, divisor: 1_000_000_000_000.0, short_suffix: " Bio.", long_suffix: " Billionen" },
-                CompactRule { threshold: 1_000_000_000.0, divisor: 1_000_000_000.0, short_suffix: " Mrd.", long_suffix: " Milliarden" },
-                CompactRule { threshold: 1_000_000.0, divisor: 1_000_000.0, short_suffix: " Mio.", long_suffix: " Millionen" },
-                CompactRule { threshold: 1_000.0, divisor: 1_000.0, short_suffix: " Tsd.", long_suffix: " Tausend" },
-            ]
-            }
-            ("fr", _) => {
-                vec![
-                CompactRule { threshold: 1_000_000_000_000.0, divisor: 1_000_000_000_000.0, short_suffix: " Bn", long_suffix: " billions" },
-                CompactRule { threshold: 1_000_000_000.0, divisor: 1_000_000_000.0, short_suffix: " Md", long_suffix: " milliards" },
-                CompactRule { threshold: 1_000_000.0, divisor: 1_000_000.0, short_suffix: " M", long_suffix: " millions" },
-                CompactRule { threshold: 1_000.0, divisor: 1_000.0, short_suffix: " k", long_suffix: " mille" },
-            ]
-            }
-            ("es", _) => {
-                vec![
-                CompactRule { threshold: 1_000_000_000_000.0, divisor: 1_000_000_000_000.0, short_suffix: " B", long_suffix: " billones" },
-                CompactRule { threshold: 1_000_000_000.0, divisor: 1_000_000_000.0, short_suffix: " mil M", long_suffix: " mil millones" },
-                CompactRule { threshold: 1_000_000.0, divisor: 1_000_000.0, short_suffix: " M", long_suffix: " millones" },
-                CompactRule { threshold: 1_000.0, divisor: 1_000.0, short_suffix: " mil", long_suffix: " mil" },
-            ]
-            }
-            ("ru", _) => {
-                vec![
-                CompactRule { threshold: 1_000_000_000_000.0, divisor: 1_000_000_000_000.0, short_suffix: " трлн", long_suffix: " трлн" },
-                CompactRule { threshold: 1_000_000_000.0, divisor: 1_000_000_000.0, short_suffix: " млрд", long_suffix: " млрд" },
-                CompactRule { threshold: 1_000_000.0, divisor: 1_000_000.0, short_suffix: " млн", long_suffix: " млн" },
-                CompactRule { threshold: 1_000.0, divisor: 1_000.0, short_suffix: " тыс.", long_suffix: " тыс." },
-            ]
-            }
-            _ => {
-                vec![
-                CompactRule { threshold: 1_000_000_000_000.0, divisor: 1_000_000_000_000.0, short_suffix: "T", long_suffix: " trillion" },
-                CompactRule { threshold: 1_000_000_000.0, divisor: 1_000_000_000.0, short_suffix: "B", long_suffix: " billion" },
-                CompactRule { threshold: 1_000_000.0, divisor: 1_000_000.0, short_suffix: "M", long_suffix: " million" },
-                CompactRule { threshold: 1_000.0, divisor: 1_000.0, short_suffix: "K", long_suffix: " thousand" },
-            ]
-            }
-        }
+        let table = Table::find(locale).or_else(|| Table::find(&Locale::en_us()));
+        let Some(table) = table else {
+            return Vec::new();
+        };
+        let short = compact_items(table.text(|row| row.compact_short));
+        let long = compact_items(table.text(|row| row.compact_long));
+        let suffix = |items: &[&'static str]| items.get(7).or(items.last()).copied().unwrap_or("");
+        let of = |list: &[Vec<&'static str>], items: &[&'static str]| {
+            list.iter()
+                .find(|other| other[0] == items[0] && other[1] == items[1])
+                .map(|other| suffix(other))
+        };
+        // The lists can start at different numbers: the shorter one takes the words of the other.
+        let main = if long.len() >= short.len() {
+            &long
+        } else {
+            &short
+        };
+        main.iter()
+            .map(|items| CompactRule {
+                threshold: power_of_ten(items[0]),
+                divisor: power_of_ten(items[1]),
+                short_suffix: of(&short, items).unwrap_or_else(|| suffix(items)),
+                long_suffix: of(&long, items).unwrap_or_else(|| suffix(items)),
+            })
+            .collect()
+    }
+
+    fn compact_patterns(
+        &self,
+        locale: &Locale,
+        display: CompactDisplay,
+    ) -> Option<Vec<CompactPattern>> {
+        // `K`, `M`, `B` are understood where words are not.
+        let table = Table::find(locale);
+        let text = match (table, display) {
+            (Some(table), CompactDisplay::Long) => table.text(|row| row.compact_long),
+            (Some(table), CompactDisplay::Short) => table.text(|row| row.compact_short),
+            (None, _) => Table::find(&Locale::en_us())?.text(|row| row.compact_short),
+        };
+        let patterns = compact_items(text).into_iter().map(|items| CompactPattern {
+            threshold: power_of_ten(items[0]),
+            divisor: power_of_ten(items[1]),
+            suffix: PluralForms::from_texts(&items[2..]),
+            alone: items.get(8).map(|text| text.to_string()),
+        });
+        Some(patterns.collect())
+    }
+
+    fn unit_forms(&self, locale: &Locale, unit: &str) -> Option<PluralForms> {
+        let item = Table::find(locale)?.name(cldr::UNITS, unit, |row| row.units)?;
+        let forms: Vec<&str> = item.split('^').collect();
+        Some(PluralForms::from_texts(&forms))
     }
 
     fn datetime_symbols(&self, locale: &Locale) -> DateTimeSymbols {
-        let lang = locale.language();
-        let region = locale.effective_region();
-        let script = locale.effective_script();
-        match (lang, script.as_str(), region.as_str()) {
-            ("zh", "Hant", _) => DateTimeSymbols {
-                months_wide: arr12([
-                    "1月", "2月", "3月", "4月", "5月", "6月", "7月", "8月", "9月", "10月", "11月",
-                    "12月",
-                ]),
-                months_short: arr12([
-                    "1月", "2月", "3月", "4月", "5月", "6月", "7月", "8月", "9月", "10月", "11月",
-                    "12月",
-                ]),
-                weekdays_wide: arr7([
-                    "星期日",
-                    "星期一",
-                    "星期二",
-                    "星期三",
-                    "星期四",
-                    "星期五",
-                    "星期六",
-                ]),
-                weekdays_short: arr7(["週日", "週一", "週二", "週三", "週四", "週五", "週六"]),
-                am: "上午".to_string(),
-                pm: "下午".to_string(),
-                use_24h: true,
-                date_full: "{YYYY}年{M}月{D}日 {EEEE}".to_string(),
-                date_long: "{YYYY}年{M}月{D}日".to_string(),
-                date_medium: "{YYYY}年{M}月{D}日".to_string(),
-                date_short: "{YYYY}/{M}/{D}".to_string(),
-                time_full: "{HH}:{mm}:{ss} {tz}".to_string(),
-                time_long: "{HH}:{mm}:{ss} {tz}".to_string(),
-                time_medium: "{HH}:{mm}:{ss}".to_string(),
-                time_short: "{HH}:{mm}".to_string(),
-                datetime_join: "{date} {time}".to_string(),
-            },
-            ("zh", _, _) => DateTimeSymbols {
-                months_wide: arr12([
-                    "一月",
-                    "二月",
-                    "三月",
-                    "四月",
-                    "五月",
-                    "六月",
-                    "七月",
-                    "八月",
-                    "九月",
-                    "十月",
-                    "十一月",
-                    "十二月",
-                ]),
-                months_short: arr12([
-                    "1月", "2月", "3月", "4月", "5月", "6月", "7月", "8月", "9月", "10月", "11月",
-                    "12月",
-                ]),
-                weekdays_wide: arr7([
-                    "星期日",
-                    "星期一",
-                    "星期二",
-                    "星期三",
-                    "星期四",
-                    "星期五",
-                    "星期六",
-                ]),
-                weekdays_short: arr7(["周日", "周一", "周二", "周三", "周四", "周五", "周六"]),
-                am: "上午".to_string(),
-                pm: "下午".to_string(),
-                use_24h: true,
-                date_full: "{YYYY}年{M}月{D}日{EEEE}".to_string(),
-                date_long: "{YYYY}年{M}月{D}日".to_string(),
-                date_medium: "{YYYY}年{M}月{D}日".to_string(),
-                date_short: "{YYYY}/{M}/{D}".to_string(),
-                time_full: "{HH}:{mm}:{ss} {tz}".to_string(),
-                time_long: "{HH}:{mm}:{ss} {tz}".to_string(),
-                time_medium: "{HH}:{mm}:{ss}".to_string(),
-                time_short: "{HH}:{mm}".to_string(),
-                datetime_join: "{date} {time}".to_string(),
-            },
-            ("ja", _, _) => DateTimeSymbols {
-                months_wide: arr12([
-                    "1月", "2月", "3月", "4月", "5月", "6月", "7月", "8月", "9月", "10月", "11月",
-                    "12月",
-                ]),
-                months_short: arr12([
-                    "1月", "2月", "3月", "4月", "5月", "6月", "7月", "8月", "9月", "10月", "11月",
-                    "12月",
-                ]),
-                weekdays_wide: arr7([
-                    "日曜日",
-                    "月曜日",
-                    "火曜日",
-                    "水曜日",
-                    "木曜日",
-                    "金曜日",
-                    "土曜日",
-                ]),
-                weekdays_short: arr7(["日", "月", "火", "水", "木", "金", "土"]),
-                am: "午前".to_string(),
-                pm: "午後".to_string(),
-                use_24h: true,
-                date_full: "{YYYY}年{M}月{D}日{EEEE}".to_string(),
-                date_long: "{YYYY}年{M}月{D}日".to_string(),
-                date_medium: "{YYYY}/{MM}/{DD}".to_string(),
-                date_short: "{YYYY}/{MM}/{DD}".to_string(),
-                time_full: "{H}時{mm}分{ss}秒 {tz}".to_string(),
-                time_long: "{H}:{mm}:{ss} {tz}".to_string(),
-                time_medium: "{H}:{mm}:{ss}".to_string(),
-                time_short: "{H}:{mm}".to_string(),
-                datetime_join: "{date} {time}".to_string(),
-            },
-            ("ko", _, _) => DateTimeSymbols {
-                months_wide: arr12([
-                    "1월", "2월", "3월", "4월", "5월", "6월", "7월", "8월", "9월", "10월", "11월",
-                    "12월",
-                ]),
-                months_short: arr12([
-                    "1월", "2월", "3월", "4월", "5월", "6월", "7월", "8월", "9월", "10월", "11월",
-                    "12월",
-                ]),
-                weekdays_wide: arr7([
-                    "일요일",
-                    "월요일",
-                    "화요일",
-                    "수요일",
-                    "목요일",
-                    "금요일",
-                    "토요일",
-                ]),
-                weekdays_short: arr7(["일", "월", "화", "수", "목", "금", "토"]),
-                am: "오전".to_string(),
-                pm: "오후".to_string(),
-                use_24h: false,
-                date_full: "{YYYY}년 {M}월 {D}일 {EEEE}".to_string(),
-                date_long: "{YYYY}년 {M}월 {D}일".to_string(),
-                date_medium: "{YYYY}. {M}. {D}.".to_string(),
-                date_short: "{YY}. {M}. {D}.".to_string(),
-                time_full: "{a} {h}시 {m}분 {ss}초 {tz}".to_string(),
-                time_long: "{a} {h}:{mm}:{ss} {tz}".to_string(),
-                time_medium: "{a} {h}:{mm}:{ss}".to_string(),
-                time_short: "{a} {h}:{mm}".to_string(),
-                datetime_join: "{date} {time}".to_string(),
-            },
-            ("de", _, _) => DateTimeSymbols {
-                months_wide: arr12([
-                    "Januar",
-                    "Februar",
-                    "März",
-                    "April",
-                    "Mai",
-                    "Juni",
-                    "Juli",
-                    "August",
-                    "September",
-                    "Oktober",
-                    "November",
-                    "Dezember",
-                ]),
-                months_short: arr12([
-                    "Jan.", "Feb.", "März", "Apr.", "Mai", "Juni", "Juli", "Aug.", "Sept.", "Okt.",
-                    "Nov.", "Dez.",
-                ]),
-                weekdays_wide: arr7([
-                    "Sonntag",
-                    "Montag",
-                    "Dienstag",
-                    "Mittwoch",
-                    "Donnerstag",
-                    "Freitag",
-                    "Samstag",
-                ]),
-                weekdays_short: arr7(["So.", "Mo.", "Di.", "Mi.", "Do.", "Fr.", "Sa."]),
-                am: "AM".to_string(),
-                pm: "PM".to_string(),
-                use_24h: true,
-                date_full: "{EEEE}, {D}. {MMMM} {YYYY}".to_string(),
-                date_long: "{D}. {MMMM} {YYYY}".to_string(),
-                date_medium: "{DD}.{MM}.{YYYY}".to_string(),
-                date_short: "{DD}.{MM}.{YY}".to_string(),
-                time_full: "{HH}:{mm}:{ss} {tz}".to_string(),
-                time_long: "{HH}:{mm}:{ss} {tz}".to_string(),
-                time_medium: "{HH}:{mm}:{ss}".to_string(),
-                time_short: "{HH}:{mm}".to_string(),
-                datetime_join: "{date}, {time}".to_string(),
-            },
-            ("fr", _, _) => DateTimeSymbols {
-                months_wide: arr12([
-                    "janvier",
-                    "février",
-                    "mars",
-                    "avril",
-                    "mai",
-                    "juin",
-                    "juillet",
-                    "août",
-                    "septembre",
-                    "octobre",
-                    "novembre",
-                    "décembre",
-                ]),
-                months_short: arr12([
-                    "janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.",
-                    "oct.", "nov.", "déc.",
-                ]),
-                weekdays_wide: arr7([
-                    "dimanche", "lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi",
-                ]),
-                weekdays_short: arr7(["dim.", "lun.", "mar.", "mer.", "jeu.", "ven.", "sam."]),
-                am: "AM".to_string(),
-                pm: "PM".to_string(),
-                use_24h: true,
-                date_full: "{EEEE} {D} {MMMM} {YYYY}".to_string(),
-                date_long: "{D} {MMMM} {YYYY}".to_string(),
-                date_medium: "{D} {MMM} {YYYY}".to_string(),
-                date_short: "{DD}/{MM}/{YYYY}".to_string(),
-                time_full: "{HH}:{mm}:{ss} {tz}".to_string(),
-                time_long: "{HH}:{mm}:{ss} {tz}".to_string(),
-                time_medium: "{HH}:{mm}:{ss}".to_string(),
-                time_short: "{HH}:{mm}".to_string(),
-                datetime_join: "{date} {time}".to_string(),
-            },
-            ("es", _, _) => DateTimeSymbols {
-                months_wide: arr12([
-                    "enero",
-                    "febrero",
-                    "marzo",
-                    "abril",
-                    "mayo",
-                    "junio",
-                    "julio",
-                    "agosto",
-                    "septiembre",
-                    "octubre",
-                    "noviembre",
-                    "diciembre",
-                ]),
-                months_short: arr12([
-                    "ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sept", "oct", "nov",
-                    "dic",
-                ]),
-                weekdays_wide: arr7([
-                    "domingo",
-                    "lunes",
-                    "martes",
-                    "miércoles",
-                    "jueves",
-                    "viernes",
-                    "sábado",
-                ]),
-                weekdays_short: arr7(["dom", "lun", "mar", "mié", "jue", "vie", "sáb"]),
-                am: "a. m.".to_string(),
-                pm: "p. m.".to_string(),
-                use_24h: true,
-                date_full: "{EEEE}, {D} de {MMMM} de {YYYY}".to_string(),
-                date_long: "{D} de {MMMM} de {YYYY}".to_string(),
-                date_medium: "{D} {MMM} {YYYY}".to_string(),
-                date_short: "{D}/{M}/{YY}".to_string(),
-                time_full: "{H}:{mm}:{ss} {tz}".to_string(),
-                time_long: "{H}:{mm}:{ss} {tz}".to_string(),
-                time_medium: "{H}:{mm}:{ss}".to_string(),
-                time_short: "{H}:{mm}".to_string(),
-                datetime_join: "{date}, {time}".to_string(),
-            },
-            ("ru", _, _) => DateTimeSymbols {
-                months_wide: arr12([
-                    "января",
-                    "февраля",
-                    "марта",
-                    "апреля",
-                    "мая",
-                    "июня",
-                    "июля",
-                    "августа",
-                    "сентября",
-                    "октября",
-                    "ноября",
-                    "декабря",
-                ]),
-                months_short: arr12([
-                    "янв.",
-                    "февр.",
-                    "мар.",
-                    "апр.",
-                    "мая",
-                    "июн.",
-                    "июл.",
-                    "авг.",
-                    "сент.",
-                    "окт.",
-                    "нояб.",
-                    "дек.",
-                ]),
-                weekdays_wide: arr7([
-                    "воскресенье",
-                    "понедельник",
-                    "вторник",
-                    "среда",
-                    "четверг",
-                    "пятница",
-                    "суббота",
-                ]),
-                weekdays_short: arr7(["вс", "пн", "вт", "ср", "чт", "пт", "сб"]),
-                am: "AM".to_string(),
-                pm: "PM".to_string(),
-                use_24h: true,
-                date_full: "{EEEE}, {D} {MMMM} {YYYY} г.".to_string(),
-                date_long: "{D} {MMMM} {YYYY} г.".to_string(),
-                date_medium: "{D} {MMM} {YYYY} г.".to_string(),
-                date_short: "{DD}.{MM}.{YYYY}".to_string(),
-                time_full: "{HH}:{mm}:{ss} {tz}".to_string(),
-                time_long: "{HH}:{mm}:{ss} {tz}".to_string(),
-                time_medium: "{HH}:{mm}:{ss}".to_string(),
-                time_short: "{HH}:{mm}".to_string(),
-                datetime_join: "{date}, {time}".to_string(),
-            },
-            ("ar", _, _) => DateTimeSymbols {
-                months_wide: arr12([
-                    "يناير",
-                    "فبراير",
-                    "مارس",
-                    "أبريل",
-                    "مايو",
-                    "يونيو",
-                    "يوليو",
-                    "أغسطس",
-                    "سبتمبر",
-                    "أكتوبر",
-                    "نوفمبر",
-                    "ديسمبر",
-                ]),
-                months_short: arr12([
-                    "يناير",
-                    "فبراير",
-                    "مارس",
-                    "أبريل",
-                    "مايو",
-                    "يونيو",
-                    "يوليو",
-                    "أغسطس",
-                    "سبتمبر",
-                    "أكتوبر",
-                    "نوفمبر",
-                    "ديسمبر",
-                ]),
-                weekdays_wide: arr7([
-                    "الأحد",
-                    "الاثنين",
-                    "الثلاثاء",
-                    "الأربعاء",
-                    "الخميس",
-                    "الجمعة",
-                    "السبت",
-                ]),
-                weekdays_short: arr7([
-                    "الأحد",
-                    "الاثنين",
-                    "الثلاثاء",
-                    "الأربعاء",
-                    "الخميس",
-                    "الجمعة",
-                    "السبت",
-                ]),
-                am: "ص".to_string(),
-                pm: "م".to_string(),
-                use_24h: false,
-                date_full: "{EEEE}، {D} {MMMM} {YYYY}".to_string(),
-                date_long: "{D} {MMMM} {YYYY}".to_string(),
-                date_medium: "{DD}/{MM}/{YYYY}".to_string(),
-                date_short: "{D}/{M}/{YYYY}".to_string(),
-                time_full: "{h}:{mm}:{ss} {a} {tz}".to_string(),
-                time_long: "{h}:{mm}:{ss} {a} {tz}".to_string(),
-                time_medium: "{h}:{mm}:{ss} {a}".to_string(),
-                time_short: "{h}:{mm} {a}".to_string(),
-                datetime_join: "{date}، {time}".to_string(),
-            },
-            ("en", _, r) if matches!(r, "GB" | "AU" | "NZ" | "IE" | "IN") => DateTimeSymbols {
-                months_wide: en_months_wide(),
-                months_short: en_months_short(),
-                weekdays_wide: en_weekdays_wide(),
-                weekdays_short: en_weekdays_short(),
-                am: "am".to_string(),
-                pm: "pm".to_string(),
-                use_24h: true,
-                date_full: "{EEEE}, {D} {MMMM} {YYYY}".to_string(),
-                date_long: "{D} {MMMM} {YYYY}".to_string(),
-                date_medium: "{D} {MMM} {YYYY}".to_string(),
-                date_short: "{DD}/{MM}/{YYYY}".to_string(),
-                time_full: "{HH}:{mm}:{ss} {tz}".to_string(),
-                time_long: "{HH}:{mm}:{ss} {tz}".to_string(),
-                time_medium: "{HH}:{mm}:{ss}".to_string(),
-                time_short: "{HH}:{mm}".to_string(),
-                datetime_join: "{date}, {time}".to_string(),
-            },
-            _ => DateTimeSymbols {
-                months_wide: en_months_wide(),
-                months_short: en_months_short(),
-                weekdays_wide: en_weekdays_wide(),
-                weekdays_short: en_weekdays_short(),
-                am: "AM".to_string(),
-                pm: "PM".to_string(),
-                use_24h: false,
-                date_full: "{EEEE}, {MMMM} {D}, {YYYY}".to_string(),
-                date_long: "{MMMM} {D}, {YYYY}".to_string(),
-                date_medium: "{MMM} {D}, {YYYY}".to_string(),
-                date_short: "{M}/{D}/{YY}".to_string(),
-                time_full: "{h}:{mm}:{ss} {a} {tz}".to_string(),
-                time_long: "{h}:{mm}:{ss} {a} {tz}".to_string(),
-                time_medium: "{h}:{mm}:{ss} {a}".to_string(),
-                time_short: "{h}:{mm} {a}".to_string(),
-                datetime_join: "{date}, {time}".to_string(),
-            },
+        let Some(table) = Table::find(locale) else {
+            return neutral_datetime_symbols();
+        };
+        let months = table.items(|row| row.months);
+        let weekdays = table.items(|row| row.weekdays);
+        let clock = table.items(|row| row.clock);
+        let [
+            date_full,
+            date_long,
+            date_medium,
+            date_short,
+            _,
+            _,
+            datetime_join,
+            _,
+        ]: [String; 8] = array(&table.items(|row| row.dates), 0);
+        let use_24h = clock[2] == "24";
+        let [time_full, time_long, time_medium, time_short]: [String; 4] =
+            array(&table.items(|row| row.times), if use_24h { 4 } else { 0 });
+        DateTimeSymbols {
+            months_wide: array(&months, 0),
+            months_short: array(&months, 12),
+            weekdays_wide: array(&weekdays, 0),
+            weekdays_short: array(&weekdays, 7),
+            am: clock[0].to_string(),
+            pm: clock[1].to_string(),
+            use_24h,
+            date_full,
+            date_long,
+            date_medium,
+            date_short,
+            time_full,
+            time_long,
+            time_medium,
+            time_short,
+            datetime_join,
         }
+    }
+
+    fn clock_pattern(&self, locale: &Locale, style: TimeStyle, hour12: bool) -> Option<String> {
+        let at = match style {
+            TimeStyle::Full => 0,
+            TimeStyle::Long => 1,
+            TimeStyle::Medium => 2,
+            TimeStyle::Short => 3,
+        };
+        let times = Table::find(locale)?.items(|row| row.times);
+        let at = if hour12 { at } else { at + 4 };
+        times.get(at).map(|pattern| pattern.to_string())
+    }
+
+    fn datetime_join(&self, locale: &Locale, style: DateStyle) -> Option<String> {
+        let dates = Table::find(locale)?.items(|row| row.dates);
+        dates
+            .get(4 + style_index(style))
+            .map(|pattern| pattern.to_string())
     }
 
     fn relative_unit(&self, locale: &Locale, unit: RelativeUnit) -> RelativeUnitPatterns {
-        let lang = locale.language();
-        let script = locale.effective_script();
-        match (lang, script.as_str(), unit) {
-            // Simplified Chinese
-            ("zh", "Hans", RelativeUnit::Second) => {
-                rel_same("{0}秒前", "{0}秒后", None, Some("现在"), None, None, None)
-            }
-            ("zh", "Hans", RelativeUnit::Minute) => rel_same(
-                "{0}分钟前",
-                "{0}分钟后",
-                None,
-                Some("此刻"),
-                None,
-                None,
-                None,
-            ),
-            ("zh", "Hans", RelativeUnit::Hour) => rel_same(
-                "{0}小时前",
-                "{0}小时后",
-                None,
-                Some("这一小时"),
-                None,
-                None,
-                None,
-            ),
-            ("zh", "Hans", RelativeUnit::Day) => rel_same(
-                "{0}天前",
-                "{0}天后",
-                Some("昨天"),
-                Some("今天"),
-                Some("明天"),
-                Some("前天"),
-                Some("后天"),
-            ),
-            ("zh", "Hans", RelativeUnit::Week) => rel_same(
-                "{0}周前",
-                "{0}周后",
-                Some("上周"),
-                Some("本周"),
-                Some("下周"),
-                None,
-                None,
-            ),
-            ("zh", "Hans", RelativeUnit::Month) => rel_same(
-                "{0}个月前",
-                "{0}个月后",
-                Some("上个月"),
-                Some("本月"),
-                Some("下个月"),
-                None,
-                None,
-            ),
-            ("zh", "Hans", RelativeUnit::Year) => rel_same(
-                "{0}年前",
-                "{0}年后",
-                Some("去年"),
-                Some("今年"),
-                Some("明年"),
-                Some("前年"),
-                Some("后年"),
-            ),
-
-            // Traditional Chinese
-            ("zh", "Hant", RelativeUnit::Second) => {
-                rel_same("{0}秒前", "{0}秒後", None, Some("現在"), None, None, None)
-            }
-            ("zh", "Hant", RelativeUnit::Minute) => rel_same(
-                "{0}分鐘前",
-                "{0}分鐘後",
-                None,
-                Some("這一分鐘"),
-                None,
-                None,
-                None,
-            ),
-            ("zh", "Hant", RelativeUnit::Hour) => rel_same(
-                "{0}小時前",
-                "{0}小時後",
-                None,
-                Some("這一小時"),
-                None,
-                None,
-                None,
-            ),
-            ("zh", "Hant", RelativeUnit::Day) => rel_same(
-                "{0}天前",
-                "{0}天後",
-                Some("昨天"),
-                Some("今天"),
-                Some("明天"),
-                Some("前天"),
-                Some("後天"),
-            ),
-            ("zh", "Hant", RelativeUnit::Week) => rel_same(
-                "{0}週前",
-                "{0}週後",
-                Some("上週"),
-                Some("本週"),
-                Some("下週"),
-                None,
-                None,
-            ),
-            ("zh", "Hant", RelativeUnit::Month) => rel_same(
-                "{0}個月前",
-                "{0}個月後",
-                Some("上個月"),
-                Some("本月"),
-                Some("下個月"),
-                None,
-                None,
-            ),
-            ("zh", "Hant", RelativeUnit::Year) => rel_same(
-                "{0}年前",
-                "{0}年後",
-                Some("去年"),
-                Some("今年"),
-                Some("明年"),
-                Some("前年"),
-                Some("後年"),
-            ),
-
-            // Japanese
-            ("ja", _, RelativeUnit::Second) => {
-                rel_same("{0}秒前", "{0}秒後", None, Some("今"), None, None, None)
-            }
-            ("ja", _, RelativeUnit::Minute) => rel_same(
-                "{0}分前",
-                "{0}分後",
-                None,
-                Some("1分以内"),
-                None,
-                None,
-                None,
-            ),
-            ("ja", _, RelativeUnit::Hour) => rel_same(
-                "{0}時間前",
-                "{0}時間後",
-                None,
-                Some("1時間以内"),
-                None,
-                None,
-                None,
-            ),
-            ("ja", _, RelativeUnit::Day) => rel_same(
-                "{0}日前",
-                "{0}日後",
-                Some("昨日"),
-                Some("今日"),
-                Some("明日"),
-                Some("一昨日"),
-                Some("明後日"),
-            ),
-            ("ja", _, RelativeUnit::Week) => rel_same(
-                "{0}週間前",
-                "{0}週間後",
-                Some("先週"),
-                Some("今週"),
-                Some("来週"),
-                None,
-                None,
-            ),
-            ("ja", _, RelativeUnit::Month) => rel_same(
-                "{0}か月前",
-                "{0}か月後",
-                Some("先月"),
-                Some("今月"),
-                Some("来月"),
-                None,
-                None,
-            ),
-            ("ja", _, RelativeUnit::Year) => rel_same(
-                "{0}年前",
-                "{0}年後",
-                Some("昨年"),
-                Some("今年"),
-                Some("来年"),
-                None,
-                None,
-            ),
-
-            // Korean
-            ("ko", _, RelativeUnit::Second) => {
-                rel_same("{0}초 전", "{0}초 후", None, Some("지금"), None, None, None)
-            }
-            ("ko", _, RelativeUnit::Minute) => rel_same(
-                "{0}분 전",
-                "{0}분 후",
-                None,
-                Some("현재 분"),
-                None,
-                None,
-                None,
-            ),
-            ("ko", _, RelativeUnit::Hour) => rel_same(
-                "{0}시간 전",
-                "{0}시간 후",
-                None,
-                Some("현재 시간"),
-                None,
-                None,
-                None,
-            ),
-            ("ko", _, RelativeUnit::Day) => rel_same(
-                "{0}일 전",
-                "{0}일 후",
-                Some("어제"),
-                Some("오늘"),
-                Some("내일"),
-                Some("그저께"),
-                Some("모레"),
-            ),
-            ("ko", _, RelativeUnit::Week) => rel_same(
-                "{0}주 전",
-                "{0}주 후",
-                Some("지난주"),
-                Some("이번 주"),
-                Some("다음 주"),
-                None,
-                None,
-            ),
-            ("ko", _, RelativeUnit::Month) => rel_same(
-                "{0}개월 전",
-                "{0}개월 후",
-                Some("지난달"),
-                Some("이번 달"),
-                Some("다음 달"),
-                None,
-                None,
-            ),
-            ("ko", _, RelativeUnit::Year) => rel_same(
-                "{0}년 전",
-                "{0}년 후",
-                Some("작년"),
-                Some("올해"),
-                Some("내년"),
-                None,
-                None,
-            ),
-
-            // German
-            ("de", _, RelativeUnit::Second) => rel_pair(
-                (
-                    "vor {0} Sekunde",
-                    "vor {0} Sekunden",
-                    "in {0} Sekunde",
-                    "in {0} Sekunden",
-                ),
-                (None, Some("jetzt"), None, None, None),
-            ),
-            ("de", _, RelativeUnit::Minute) => rel_pair(
-                (
-                    "vor {0} Minute",
-                    "vor {0} Minuten",
-                    "in {0} Minute",
-                    "in {0} Minuten",
-                ),
-                (None, Some("in dieser Minute"), None, None, None),
-            ),
-            ("de", _, RelativeUnit::Hour) => rel_pair(
-                (
-                    "vor {0} Stunde",
-                    "vor {0} Stunden",
-                    "in {0} Stunde",
-                    "in {0} Stunden",
-                ),
-                (None, Some("in dieser Stunde"), None, None, None),
-            ),
-            ("de", _, RelativeUnit::Day) => rel_pair(
-                ("vor {0} Tag", "vor {0} Tagen", "in {0} Tag", "in {0} Tagen"),
-                (
-                    Some("gestern"),
-                    Some("heute"),
-                    Some("morgen"),
-                    Some("vorgestern"),
-                    Some("übermorgen"),
-                ),
-            ),
-            ("de", _, RelativeUnit::Week) => rel_pair(
-                (
-                    "vor {0} Woche",
-                    "vor {0} Wochen",
-                    "in {0} Woche",
-                    "in {0} Wochen",
-                ),
-                (
-                    Some("letzte Woche"),
-                    Some("diese Woche"),
-                    Some("nächste Woche"),
-                    None,
-                    None,
-                ),
-            ),
-            ("de", _, RelativeUnit::Month) => rel_pair(
-                (
-                    "vor {0} Monat",
-                    "vor {0} Monaten",
-                    "in {0} Monat",
-                    "in {0} Monaten",
-                ),
-                (
-                    Some("letzten Monat"),
-                    Some("diesen Monat"),
-                    Some("nächsten Monat"),
-                    None,
-                    None,
-                ),
-            ),
-            ("de", _, RelativeUnit::Year) => rel_pair(
-                (
-                    "vor {0} Jahr",
-                    "vor {0} Jahren",
-                    "in {0} Jahr",
-                    "in {0} Jahren",
-                ),
-                (
-                    Some("letztes Jahr"),
-                    Some("dieses Jahr"),
-                    Some("nächstes Jahr"),
-                    None,
-                    None,
-                ),
-            ),
-
-            // French
-            ("fr", _, RelativeUnit::Second) => rel_pair(
-                (
-                    "il y a {0} seconde",
-                    "il y a {0} secondes",
-                    "dans {0} seconde",
-                    "dans {0} secondes",
-                ),
-                (None, Some("maintenant"), None, None, None),
-            ),
-            ("fr", _, RelativeUnit::Minute) => rel_pair(
-                (
-                    "il y a {0} minute",
-                    "il y a {0} minutes",
-                    "dans {0} minute",
-                    "dans {0} minutes",
-                ),
-                (None, Some("cette minute-ci"), None, None, None),
-            ),
-            ("fr", _, RelativeUnit::Hour) => rel_pair(
-                (
-                    "il y a {0} heure",
-                    "il y a {0} heures",
-                    "dans {0} heure",
-                    "dans {0} heures",
-                ),
-                (None, Some("cette heure-ci"), None, None, None),
-            ),
-            ("fr", _, RelativeUnit::Day) => rel_pair(
-                (
-                    "il y a {0} jour",
-                    "il y a {0} jours",
-                    "dans {0} jour",
-                    "dans {0} jours",
-                ),
-                (
-                    Some("hier"),
-                    Some("aujourd’hui"),
-                    Some("demain"),
-                    Some("avant-hier"),
-                    Some("après-demain"),
-                ),
-            ),
-            ("fr", _, RelativeUnit::Week) => rel_pair(
-                (
-                    "il y a {0} semaine",
-                    "il y a {0} semaines",
-                    "dans {0} semaine",
-                    "dans {0} semaines",
-                ),
-                (
-                    Some("la semaine dernière"),
-                    Some("cette semaine"),
-                    Some("la semaine prochaine"),
-                    None,
-                    None,
-                ),
-            ),
-            ("fr", _, RelativeUnit::Month) => rel_pair(
-                (
-                    "il y a {0} mois",
-                    "il y a {0} mois",
-                    "dans {0} mois",
-                    "dans {0} mois",
-                ),
-                (
-                    Some("le mois dernier"),
-                    Some("ce mois-ci"),
-                    Some("le mois prochain"),
-                    None,
-                    None,
-                ),
-            ),
-            ("fr", _, RelativeUnit::Year) => rel_pair(
-                (
-                    "il y a {0} an",
-                    "il y a {0} ans",
-                    "dans {0} an",
-                    "dans {0} ans",
-                ),
-                (
-                    Some("l’année dernière"),
-                    Some("cette année"),
-                    Some("l’année prochaine"),
-                    None,
-                    None,
-                ),
-            ),
-
-            // Spanish
-            ("es", _, RelativeUnit::Second) => rel_pair(
-                (
-                    "hace {0} segundo",
-                    "hace {0} segundos",
-                    "dentro de {0} segundo",
-                    "dentro de {0} segundos",
-                ),
-                (None, Some("ahora"), None, None, None),
-            ),
-            ("es", _, RelativeUnit::Minute) => rel_pair(
-                (
-                    "hace {0} minuto",
-                    "hace {0} minutos",
-                    "dentro de {0} minuto",
-                    "dentro de {0} minutos",
-                ),
-                (None, Some("este minuto"), None, None, None),
-            ),
-            ("es", _, RelativeUnit::Hour) => rel_pair(
-                (
-                    "hace {0} hora",
-                    "hace {0} horas",
-                    "dentro de {0} hora",
-                    "dentro de {0} horas",
-                ),
-                (None, Some("esta hora"), None, None, None),
-            ),
-            ("es", _, RelativeUnit::Day) => rel_pair(
-                (
-                    "hace {0} día",
-                    "hace {0} días",
-                    "dentro de {0} día",
-                    "dentro de {0} días",
-                ),
-                (
-                    Some("ayer"),
-                    Some("hoy"),
-                    Some("mañana"),
-                    Some("anteayer"),
-                    Some("pasado mañana"),
-                ),
-            ),
-            ("es", _, RelativeUnit::Week) => rel_pair(
-                (
-                    "hace {0} semana",
-                    "hace {0} semanas",
-                    "dentro de {0} semana",
-                    "dentro de {0} semanas",
-                ),
-                (
-                    Some("la semana pasada"),
-                    Some("esta semana"),
-                    Some("la próxima semana"),
-                    None,
-                    None,
-                ),
-            ),
-            ("es", _, RelativeUnit::Month) => rel_pair(
-                (
-                    "hace {0} mes",
-                    "hace {0} meses",
-                    "dentro de {0} mes",
-                    "dentro de {0} meses",
-                ),
-                (
-                    Some("el mes pasado"),
-                    Some("este mes"),
-                    Some("el próximo mes"),
-                    None,
-                    None,
-                ),
-            ),
-            ("es", _, RelativeUnit::Year) => rel_pair(
-                (
-                    "hace {0} año",
-                    "hace {0} años",
-                    "dentro de {0} año",
-                    "dentro de {0} años",
-                ),
-                (
-                    Some("el año pasado"),
-                    Some("este año"),
-                    Some("el próximo año"),
-                    None,
-                    None,
-                ),
-            ),
-
-            // Russian
-            ("ru", _, RelativeUnit::Second) => rel_pair(
-                (
-                    "{0} секунду назад",
-                    "{0} секунд назад",
-                    "через {0} секунду",
-                    "через {0} секунд",
-                ),
-                (None, Some("сейчас"), None, None, None),
-            ),
-            ("ru", _, RelativeUnit::Minute) => rel_pair(
-                (
-                    "{0} минуту назад",
-                    "{0} минут назад",
-                    "через {0} минуту",
-                    "через {0} минут",
-                ),
-                (None, Some("в эту минуту"), None, None, None),
-            ),
-            ("ru", _, RelativeUnit::Hour) => rel_pair(
-                (
-                    "{0} час назад",
-                    "{0} часов назад",
-                    "через {0} час",
-                    "через {0} часов",
-                ),
-                (None, Some("в этот час"), None, None, None),
-            ),
-            ("ru", _, RelativeUnit::Day) => rel_pair(
-                (
-                    "{0} день назад",
-                    "{0} дней назад",
-                    "через {0} день",
-                    "через {0} дней",
-                ),
-                (
-                    Some("вчера"),
-                    Some("сегодня"),
-                    Some("завтра"),
-                    Some("позавчера"),
-                    Some("послезавтра"),
-                ),
-            ),
-            ("ru", _, RelativeUnit::Week) => rel_pair(
-                (
-                    "{0} неделю назад",
-                    "{0} недель назад",
-                    "через {0} неделю",
-                    "через {0} недель",
-                ),
-                (
-                    Some("на прошлой неделе"),
-                    Some("на этой неделе"),
-                    Some("на следующей неделе"),
-                    None,
-                    None,
-                ),
-            ),
-            ("ru", _, RelativeUnit::Month) => rel_pair(
-                (
-                    "{0} месяц назад",
-                    "{0} месяцев назад",
-                    "через {0} месяц",
-                    "через {0} месяцев",
-                ),
-                (
-                    Some("в прошлом месяце"),
-                    Some("в этом месяце"),
-                    Some("в следующем месяце"),
-                    None,
-                    None,
-                ),
-            ),
-            ("ru", _, RelativeUnit::Year) => rel_pair(
-                (
-                    "{0} год назад",
-                    "{0} лет назад",
-                    "через {0} год",
-                    "через {0} лет",
-                ),
-                (
-                    Some("в прошлом году"),
-                    Some("в этом году"),
-                    Some("в следующем году"),
-                    None,
-                    None,
-                ),
-            ),
-
-            // Arabic
-            ("ar", _, RelativeUnit::Second) => rel_same(
-                "قبل {0} ثانية",
-                "خلال {0} ثانية",
-                None,
-                Some("الآن"),
-                None,
-                None,
-                None,
-            ),
-            ("ar", _, RelativeUnit::Minute) => rel_same(
-                "قبل {0} دقيقة",
-                "خلال {0} دقيقة",
-                None,
-                Some("هذه الدقيقة"),
-                None,
-                None,
-                None,
-            ),
-            ("ar", _, RelativeUnit::Hour) => rel_same(
-                "قبل {0} ساعة",
-                "خلال {0} ساعة",
-                None,
-                Some("هذه الساعة"),
-                None,
-                None,
-                None,
-            ),
-            ("ar", _, RelativeUnit::Day) => rel_same(
-                "قبل {0} يوم",
-                "خلال {0} يوم",
-                Some("أمس"),
-                Some("اليوم"),
-                Some("غدًا"),
-                Some("أول أمس"),
-                Some("بعد غد"),
-            ),
-            ("ar", _, RelativeUnit::Week) => rel_same(
-                "قبل {0} أسبوع",
-                "خلال {0} أسبوع",
-                Some("الأسبوع الماضي"),
-                Some("هذا الأسبوع"),
-                Some("الأسبوع القادم"),
-                None,
-                None,
-            ),
-            ("ar", _, RelativeUnit::Month) => rel_same(
-                "قبل {0} شهر",
-                "خلال {0} شهر",
-                Some("الشهر الماضي"),
-                Some("هذا الشهر"),
-                Some("الشهر القادم"),
-                None,
-                None,
-            ),
-            ("ar", _, RelativeUnit::Year) => rel_same(
-                "قبل {0} سنة",
-                "خلال {0} سنة",
-                Some("السنة الماضية"),
-                Some("هذه السنة"),
-                Some("السنة القادمة"),
-                None,
-                None,
-            ),
-
-            // Default English
-            (_, _, RelativeUnit::Second) => rel_pair(
-                (
-                    "{0} second ago",
-                    "{0} seconds ago",
-                    "in {0} second",
-                    "in {0} seconds",
-                ),
-                (None, Some("now"), None, None, None),
-            ),
-            (_, _, RelativeUnit::Minute) => rel_pair(
-                (
-                    "{0} minute ago",
-                    "{0} minutes ago",
-                    "in {0} minute",
-                    "in {0} minutes",
-                ),
-                (None, Some("this minute"), None, None, None),
-            ),
-            (_, _, RelativeUnit::Hour) => rel_pair(
-                (
-                    "{0} hour ago",
-                    "{0} hours ago",
-                    "in {0} hour",
-                    "in {0} hours",
-                ),
-                (None, Some("this hour"), None, None, None),
-            ),
-            (_, _, RelativeUnit::Day) => rel_pair(
-                ("{0} day ago", "{0} days ago", "in {0} day", "in {0} days"),
-                (
-                    Some("yesterday"),
-                    Some("today"),
-                    Some("tomorrow"),
-                    None,
-                    None,
-                ),
-            ),
-            (_, _, RelativeUnit::Week) => rel_pair(
-                (
-                    "{0} week ago",
-                    "{0} weeks ago",
-                    "in {0} week",
-                    "in {0} weeks",
-                ),
-                (
-                    Some("last week"),
-                    Some("this week"),
-                    Some("next week"),
-                    None,
-                    None,
-                ),
-            ),
-            (_, _, RelativeUnit::Month) => rel_pair(
-                (
-                    "{0} month ago",
-                    "{0} months ago",
-                    "in {0} month",
-                    "in {0} months",
-                ),
-                (
-                    Some("last month"),
-                    Some("this month"),
-                    Some("next month"),
-                    None,
-                    None,
-                ),
-            ),
-            (_, _, RelativeUnit::Year) => rel_pair(
-                (
-                    "{0} year ago",
-                    "{0} years ago",
-                    "in {0} year",
-                    "in {0} years",
-                ),
-                (
-                    Some("last year"),
-                    Some("this year"),
-                    Some("next year"),
-                    None,
-                    None,
-                ),
-            ),
+        let Some(items) = relative_items(locale, unit) else {
+            return neutral_relative_unit(unit);
+        };
+        let past = PluralForms::from_texts(&items[5..11]);
+        let future = PluralForms::from_texts(&items[11..17]);
+        let word = |i: usize| (!items[i].is_empty()).then(|| items[i].to_string());
+        RelativeUnitPatterns {
+            past_one: past.get(PluralCategory::One).to_string(),
+            past_other: past.get(PluralCategory::Other).to_string(),
+            future_one: future.get(PluralCategory::One).to_string(),
+            future_other: future.get(PluralCategory::Other).to_string(),
+            prev_word: word(1),
+            current_word: word(2),
+            next_word: word(3),
+            prev2_word: word(0),
+            next2_word: word(4),
         }
     }
 
+    fn relative_forms(
+        &self,
+        locale: &Locale,
+        unit: RelativeUnit,
+        past: bool,
+    ) -> Option<PluralForms> {
+        let items = relative_items(locale, unit)?;
+        let from = if past { 5 } else { 11 };
+        Some(PluralForms::from_texts(&items[from..from + 6]))
+    }
+
     fn list_patterns(&self, locale: &Locale, list_type: ListType) -> ListPatterns {
-        let lang = locale.language();
-        match (lang, list_type) {
-            ("zh", ListType::Conjunction) => {
-                list_pat("{0}和{1}", "{0}、{1}", "{0}、{1}", "{0}和{1}")
-            }
-            ("zh", ListType::Disjunction) => {
-                list_pat("{0}或{1}", "{0}、{1}", "{0}、{1}", "{0}或{1}")
-            }
-            ("zh", ListType::Unit) => list_pat("{0}{1}", "{0}{1}", "{0}{1}", "{0}{1}"),
-
-            ("ja", ListType::Conjunction) => {
-                list_pat("{0}、{1}", "{0}、{1}", "{0}、{1}", "{0}、{1}")
-            }
-            ("ja", ListType::Disjunction) => {
-                list_pat("{0}または{1}", "{0}、{1}", "{0}、{1}", "{0}、または{1}")
-            }
-            ("ja", ListType::Unit) => list_pat("{0} {1}", "{0} {1}", "{0} {1}", "{0} {1}"),
-
-            ("ko", ListType::Conjunction) => {
-                list_pat("{0} 및 {1}", "{0}, {1}", "{0}, {1}", "{0} 및 {1}")
-            }
-            ("ko", ListType::Disjunction) => {
-                list_pat("{0} 또는 {1}", "{0}, {1}", "{0}, {1}", "{0} 또는 {1}")
-            }
-            ("ko", ListType::Unit) => list_pat("{0} {1}", "{0} {1}", "{0} {1}", "{0} {1}"),
-
-            ("de", ListType::Conjunction) => {
-                list_pat("{0} und {1}", "{0}, {1}", "{0}, {1}", "{0} und {1}")
-            }
-            ("de", ListType::Disjunction) => {
-                list_pat("{0} oder {1}", "{0}, {1}", "{0}, {1}", "{0} oder {1}")
-            }
-            ("de", ListType::Unit) => list_pat("{0}, {1}", "{0}, {1}", "{0}, {1}", "{0}, {1}"),
-
-            ("fr", ListType::Conjunction) => {
-                list_pat("{0} et {1}", "{0}, {1}", "{0}, {1}", "{0} et {1}")
-            }
-            ("fr", ListType::Disjunction) => {
-                list_pat("{0} ou {1}", "{0}, {1}", "{0}, {1}", "{0} ou {1}")
-            }
-            ("fr", ListType::Unit) => list_pat("{0} et {1}", "{0}, {1}", "{0}, {1}", "{0} et {1}"),
-
-            ("es", ListType::Conjunction) => {
-                list_pat("{0} y {1}", "{0}, {1}", "{0}, {1}", "{0} y {1}")
-            }
-            ("es", ListType::Disjunction) => {
-                list_pat("{0} o {1}", "{0}, {1}", "{0}, {1}", "{0} o {1}")
-            }
-            ("es", ListType::Unit) => list_pat("{0}, {1}", "{0}, {1}", "{0}, {1}", "{0}, {1}"),
-
-            ("ru", ListType::Conjunction) => {
-                list_pat("{0} и {1}", "{0}, {1}", "{0}, {1}", "{0} и {1}")
-            }
-            ("ru", ListType::Disjunction) => {
-                list_pat("{0} или {1}", "{0}, {1}", "{0}, {1}", "{0} или {1}")
-            }
-            ("ru", ListType::Unit) => list_pat("{0} {1}", "{0} {1}", "{0} {1}", "{0} {1}"),
-
-            ("ar", ListType::Conjunction) => {
-                list_pat("{0} و{1}", "{0}، {1}", "{0}، {1}", "{0}، و{1}")
-            }
-            ("ar", ListType::Disjunction) => {
-                list_pat("{0} أو {1}", "{0}، {1}", "{0}، {1}", "{0}، أو {1}")
-            }
-            ("ar", ListType::Unit) => list_pat("{0} و{1}", "{0}، {1}", "{0}، {1}", "{0}، و{1}"),
-
-            (_, ListType::Conjunction) => {
-                list_pat("{0} and {1}", "{0}, {1}", "{0}, {1}", "{0}, and {1}")
-            }
-            (_, ListType::Disjunction) => {
-                list_pat("{0} or {1}", "{0}, {1}", "{0}, {1}", "{0}, or {1}")
-            }
-            (_, ListType::Unit) => list_pat("{0}, {1}", "{0}, {1}", "{0}, {1}", "{0}, {1}"),
+        let items = Table::find(locale).map_or_else(
+            || vec!["{0}, {1}"; 12],
+            |table| table.items(|row| row.lists),
+        );
+        let from = match list_type {
+            ListType::Conjunction => 0,
+            ListType::Disjunction => 4,
+            ListType::Unit => 8,
+        };
+        let [pair, start, middle, end]: [String; 4] = array(&items, from);
+        ListPatterns {
+            pair,
+            start,
+            middle,
+            end,
         }
     }
 
     fn language_name(&self, locale: &Locale, code: &str) -> Option<String> {
-        let lang = locale.language();
-        let script = locale.effective_script();
-        let c = code.to_ascii_lowercase();
-        let name = match (lang, script.as_str(), c.as_str()) {
-            ("zh", "Hant", "zh") => "中文",
-            ("zh", "Hant", "en") => "英文",
-            ("zh", "Hant", "ja") => "日文",
-            ("zh", "Hant", "ko") => "韓文",
-            ("zh", "Hant", "fr") => "法文",
-            ("zh", "Hant", "de") => "德文",
-            ("zh", "Hant", "es") => "西班牙文",
-            ("zh", "Hant", "pt") => "葡萄牙文",
-            ("zh", "Hant", "ru") => "俄文",
-            ("zh", "Hant", "ar") => "阿拉伯文",
-            ("zh", "Hant", "it") => "義大利文",
-            ("zh", "Hant", "hi") => "印地文",
-
-            ("zh", _, "zh") => "中文",
-            ("zh", _, "en") => "英语",
-            ("zh", _, "ja") => "日语",
-            ("zh", _, "ko") => "韩语",
-            ("zh", _, "fr") => "法语",
-            ("zh", _, "de") => "德语",
-            ("zh", _, "es") => "西班牙语",
-            ("zh", _, "pt") => "葡萄牙语",
-            ("zh", _, "ru") => "俄语",
-            ("zh", _, "ar") => "阿拉伯语",
-            ("zh", _, "it") => "意大利语",
-            ("zh", _, "hi") => "印地语",
-            ("zh", _, "vi") => "越南语",
-            ("zh", _, "th") => "泰语",
-            ("zh", _, "tr") => "土耳其语",
-            ("zh", _, "pl") => "波兰语",
-            ("zh", _, "nl") => "荷兰语",
-            ("zh", _, "uk") => "乌克兰语",
-            ("zh", _, "he") => "希伯来语",
-
-            ("ja", _, "zh") => "中国語",
-            ("ja", _, "en") => "英語",
-            ("ja", _, "ja") => "日本語",
-            ("ja", _, "ko") => "韓国語",
-            ("ja", _, "fr") => "フランス語",
-            ("ja", _, "de") => "ドイツ語",
-            ("ja", _, "es") => "スペイン語",
-            ("ja", _, "ru") => "ロシア語",
-            ("ja", _, "ar") => "アラビア語",
-
-            ("de", _, "zh") => "Chinesisch",
-            ("de", _, "en") => "Englisch",
-            ("de", _, "ja") => "Japanisch",
-            ("de", _, "ko") => "Koreanisch",
-            ("de", _, "fr") => "Französisch",
-            ("de", _, "de") => "Deutsch",
-            ("de", _, "es") => "Spanisch",
-            ("de", _, "ru") => "Russisch",
-            ("de", _, "ar") => "Arabisch",
-
-            ("fr", _, "zh") => "chinois",
-            ("fr", _, "en") => "anglais",
-            ("fr", _, "ja") => "japonais",
-            ("fr", _, "ko") => "coréen",
-            ("fr", _, "fr") => "français",
-            ("fr", _, "de") => "allemand",
-            ("fr", _, "es") => "espagnol",
-            ("fr", _, "ru") => "russe",
-            ("fr", _, "ar") => "arabe",
-
-            (_, _, "zh") => "Chinese",
-            (_, _, "en") => "English",
-            (_, _, "ja") => "Japanese",
-            (_, _, "ko") => "Korean",
-            (_, _, "fr") => "French",
-            (_, _, "de") => "German",
-            (_, _, "es") => "Spanish",
-            (_, _, "pt") => "Portuguese",
-            (_, _, "it") => "Italian",
-            (_, _, "ru") => "Russian",
-            (_, _, "ar") => "Arabic",
-            (_, _, "hi") => "Hindi",
-            (_, _, "vi") => "Vietnamese",
-            (_, _, "th") => "Thai",
-            (_, _, "id") => "Indonesian",
-            (_, _, "tr") => "Turkish",
-            (_, _, "pl") => "Polish",
-            (_, _, "nl") => "Dutch",
-            (_, _, "sv") => "Swedish",
-            (_, _, "uk") => "Ukrainian",
-            (_, _, "he") => "Hebrew",
-            (_, _, "fa") => "Persian",
-            (_, _, "el") => "Greek",
-            _ => return None,
-        };
-        Some(name.to_string())
+        display_name(locale, cldr::LANGUAGES, code, |row| row.language_names)
     }
 
     fn region_name(&self, locale: &Locale, code: &str) -> Option<String> {
-        let lang = locale.language();
-        let script = locale.effective_script();
-        let r = code.to_ascii_uppercase();
-        let name = match (lang, script.as_str(), r.as_str()) {
-            ("zh", "Hant", "CN") => "中國",
-            ("zh", "Hant", "TW") => "台灣",
-            ("zh", "Hant", "HK") => "香港",
-            ("zh", "Hant", "US") => "美國",
-            ("zh", "Hant", "GB") => "英國",
-            ("zh", "Hant", "JP") => "日本",
-            ("zh", "Hant", "KR") => "南韓",
-            ("zh", "Hant", "DE") => "德國",
-            ("zh", "Hant", "FR") => "法國",
-
-            ("zh", _, "CN") => "中国",
-            ("zh", _, "TW") => "中国台湾",
-            ("zh", _, "HK") => "中国香港",
-            ("zh", _, "US") => "美国",
-            ("zh", _, "GB") => "英国",
-            ("zh", _, "JP") => "日本",
-            ("zh", _, "KR") => "韩国",
-            ("zh", _, "DE") => "德国",
-            ("zh", _, "FR") => "法国",
-            ("zh", _, "ES") => "西班牙",
-            ("zh", _, "IT") => "意大利",
-            ("zh", _, "RU") => "俄罗斯",
-            ("zh", _, "BR") => "巴西",
-            ("zh", _, "CA") => "加拿大",
-            ("zh", _, "AU") => "澳大利亚",
-            ("zh", _, "IN") => "印度",
-            ("zh", _, "SG") => "新加坡",
-
-            ("ja", _, "CN") => "中国",
-            ("ja", _, "US") => "アメリカ合衆国",
-            ("ja", _, "GB") => "イギリス",
-            ("ja", _, "JP") => "日本",
-            ("ja", _, "KR") => "韓国",
-            ("ja", _, "DE") => "ドイツ",
-            ("ja", _, "FR") => "フランス",
-
-            (_, _, "CN") => "China",
-            (_, _, "TW") => "Taiwan",
-            (_, _, "HK") => "Hong Kong",
-            (_, _, "US") => "United States",
-            (_, _, "GB") => "United Kingdom",
-            (_, _, "JP") => "Japan",
-            (_, _, "KR") => "South Korea",
-            (_, _, "DE") => "Germany",
-            (_, _, "FR") => "France",
-            (_, _, "ES") => "Spain",
-            (_, _, "IT") => "Italy",
-            (_, _, "RU") => "Russia",
-            (_, _, "BR") => "Brazil",
-            (_, _, "CA") => "Canada",
-            (_, _, "AU") => "Australia",
-            (_, _, "IN") => "India",
-            (_, _, "SG") => "Singapore",
-            (_, _, "EG") => "Egypt",
-            (_, _, "SA") => "Saudi Arabia",
-            (_, _, "IL") => "Israel",
-            _ => return None,
-        };
-        Some(name.to_string())
+        display_name(locale, cldr::REGIONS, code, |row| row.region_names)
     }
 
     fn script_name(&self, locale: &Locale, code: &str) -> Option<String> {
-        let lang = locale.language();
-        let name = match (lang, code) {
-            ("zh", "Hans") => "简体中文",
-            ("zh", "Hant") => "繁体中文",
-            ("zh", "Latn") => "拉丁文",
-            ("zh", "Cyrl") => "西里尔文",
-            ("zh", "Arab") => "阿拉伯文",
-            ("zh", "Hebr") => "希伯来文",
-            ("zh", "Jpan") => "日文",
-            ("zh", "Kore") => "韩文",
-            ("zh", "Deva") => "天城文",
-
-            (_, "Hans") => "Simplified",
-            (_, "Hant") => "Traditional",
-            (_, "Latn") => "Latin",
-            (_, "Cyrl") => "Cyrillic",
-            (_, "Arab") => "Arabic",
-            (_, "Hebr") => "Hebrew",
-            (_, "Jpan") => "Japanese",
-            (_, "Kore") => "Korean",
-            (_, "Deva") => "Devanagari",
-            (_, "Grek") => "Greek",
-            (_, "Thai") => "Thai",
-            _ => return None,
-        };
-        Some(name.to_string())
+        display_name(locale, cldr::SCRIPTS, code, |row| row.script_names)
     }
 
     fn currency_name(&self, locale: &Locale, code: &str) -> Option<String> {
-        let lang = locale.language();
-        let c = code.to_ascii_uppercase();
-        let name = match (lang, c.as_str()) {
-            ("zh", "CNY") => "人民币",
-            ("zh", "USD") => "美元",
-            ("zh", "EUR") => "欧元",
-            ("zh", "GBP") => "英镑",
-            ("zh", "JPY") => "日元",
-            ("zh", "KRW") => "韩元",
-            ("zh", "HKD") => "港元",
-            ("zh", "TWD") => "新台币",
-            ("zh", "CHF") => "瑞士法郎",
-            ("zh", "RUB") => "俄罗斯卢布",
-            ("zh", "INR") => "印度卢比",
-
-            ("ja", "CNY") => "中国人民元",
-            ("ja", "USD") => "米ドル",
-            ("ja", "EUR") => "ユーロ",
-            ("ja", "GBP") => "英国ポンド",
-            ("ja", "JPY") => "日本円",
-
-            (_, "CNY") => "Chinese Yuan",
-            (_, "USD") => "US Dollar",
-            (_, "EUR") => "Euro",
-            (_, "GBP") => "British Pound",
-            (_, "JPY") => "Japanese Yen",
-            (_, "KRW") => "South Korean Won",
-            (_, "HKD") => "Hong Kong Dollar",
-            (_, "TWD") => "New Taiwan Dollar",
-            (_, "CHF") => "Swiss Franc",
-            (_, "CAD") => "Canadian Dollar",
-            (_, "AUD") => "Australian Dollar",
-            (_, "INR") => "Indian Rupee",
-            (_, "RUB") => "Russian Ruble",
-            (_, "BRL") => "Brazilian Real",
-            _ => return None,
-        };
-        Some(name.to_string())
+        display_name(locale, cldr::CURRENCIES, code, |row| row.currency_names)
     }
+}
+
+fn compact_items(text: &'static str) -> Vec<Vec<&'static str>> {
+    text.split('|')
+        .map(|item| item.split('^').collect::<Vec<&'static str>>())
+        .filter(|items| items.len() > 2)
+        .collect()
+}
+
+fn power_of_ten(exponent: &str) -> f64 {
+    10.0f64.powi(exponent.parse().unwrap_or(0))
+}
+
+/// The words, past forms and future forms of a unit.
+fn relative_items(locale: &Locale, unit: RelativeUnit) -> Option<Vec<&'static str>> {
+    let text = Table::find(locale)?.text(|row| row.relative);
+    let items: Vec<&'static str> = text.split('^').nth(unit_index(unit))?.split('|').collect();
+    (items.len() == 17).then_some(items)
 }
 
 /// Overlay [`LocaleDataProvider`] that layers user-supplied locale rules on top of a fallback
@@ -2194,126 +959,58 @@ impl LocaleDataProvider for CustomDataProvider {
     fn currency_name(&self, locale: &Locale, code: &str) -> Option<String> {
         self.fallback.currency_name(locale, code)
     }
-}
 
-fn arr12(items: [&str; 12]) -> [String; 12] {
-    [
-        items[0].to_string(),
-        items[1].to_string(),
-        items[2].to_string(),
-        items[3].to_string(),
-        items[4].to_string(),
-        items[5].to_string(),
-        items[6].to_string(),
-        items[7].to_string(),
-        items[8].to_string(),
-        items[9].to_string(),
-        items[10].to_string(),
-        items[11].to_string(),
-    ]
-}
+    fn number_patterns(&self, locale: &Locale) -> Option<NumberPatterns> {
+        if has_override(&self.number_overrides, locale) {
+            return None;
+        }
+        self.fallback.number_patterns(locale)
+    }
 
-fn arr7(items: [&str; 7]) -> [String; 7] {
-    [
-        items[0].to_string(),
-        items[1].to_string(),
-        items[2].to_string(),
-        items[3].to_string(),
-        items[4].to_string(),
-        items[5].to_string(),
-        items[6].to_string(),
-    ]
-}
+    fn currency_symbol(&self, locale: &Locale, code: &str) -> Option<String> {
+        self.fallback.currency_symbol(locale, code)
+    }
 
-fn en_months_wide() -> [String; 12] {
-    arr12([
-        "January",
-        "February",
-        "March",
-        "April",
-        "May",
-        "June",
-        "July",
-        "August",
-        "September",
-        "October",
-        "November",
-        "December",
-    ])
-}
+    fn compact_patterns(
+        &self,
+        locale: &Locale,
+        display: CompactDisplay,
+    ) -> Option<Vec<CompactPattern>> {
+        self.fallback.compact_patterns(locale, display)
+    }
 
-fn en_months_short() -> [String; 12] {
-    arr12([
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ])
-}
+    fn unit_forms(&self, locale: &Locale, unit: &str) -> Option<PluralForms> {
+        self.fallback.unit_forms(locale, unit)
+    }
 
-fn en_weekdays_wide() -> [String; 7] {
-    arr7([
-        "Sunday",
-        "Monday",
-        "Tuesday",
-        "Wednesday",
-        "Thursday",
-        "Friday",
-        "Saturday",
-    ])
-}
+    fn relative_forms(
+        &self,
+        locale: &Locale,
+        unit: RelativeUnit,
+        past: bool,
+    ) -> Option<PluralForms> {
+        self.fallback.relative_forms(locale, unit, past)
+    }
 
-fn en_weekdays_short() -> [String; 7] {
-    arr7(["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"])
-}
+    fn clock_pattern(&self, locale: &Locale, style: TimeStyle, hour12: bool) -> Option<String> {
+        if has_override(&self.datetime_overrides, locale) {
+            return None;
+        }
+        self.fallback.clock_pattern(locale, style, hour12)
+    }
 
-fn rel_same(
-    past: &str,
-    future: &str,
-    prev: Option<&str>,
-    cur: Option<&str>,
-    next: Option<&str>,
-    prev2: Option<&str>,
-    next2: Option<&str>,
-) -> RelativeUnitPatterns {
-    RelativeUnitPatterns {
-        past_one: past.to_string(),
-        past_other: past.to_string(),
-        future_one: future.to_string(),
-        future_other: future.to_string(),
-        prev_word: prev.map(str::to_string),
-        current_word: cur.map(str::to_string),
-        next_word: next.map(str::to_string),
-        prev2_word: prev2.map(str::to_string),
-        next2_word: next2.map(str::to_string),
+    fn datetime_join(&self, locale: &Locale, style: DateStyle) -> Option<String> {
+        if has_override(&self.datetime_overrides, locale) {
+            return None;
+        }
+        self.fallback.datetime_join(locale, style)
     }
 }
 
-fn rel_pair(
-    templates: (&str, &str, &str, &str),
-    words: (
-        Option<&str>,
-        Option<&str>,
-        Option<&str>,
-        Option<&str>,
-        Option<&str>,
-    ),
-) -> RelativeUnitPatterns {
-    RelativeUnitPatterns {
-        past_one: templates.0.to_string(),
-        past_other: templates.1.to_string(),
-        future_one: templates.2.to_string(),
-        future_other: templates.3.to_string(),
-        prev_word: words.0.map(str::to_string),
-        current_word: words.1.map(str::to_string),
-        next_word: words.2.map(str::to_string),
-        prev2_word: words.3.map(str::to_string),
-        next2_word: words.4.map(str::to_string),
-    }
-}
-
-fn list_pat(pair: &str, start: &str, middle: &str, end: &str) -> ListPatterns {
-    ListPatterns {
-        pair: pair.to_string(),
-        start: start.to_string(),
-        middle: middle.to_string(),
-        end: end.to_string(),
-    }
+fn has_override<T>(overrides: &HashMap<String, T>, locale: &Locale) -> bool {
+    !overrides.is_empty()
+        && locale
+            .fallback_chain()
+            .iter()
+            .any(|cand| overrides.contains_key(&cand.to_string()))
 }

@@ -1,0 +1,229 @@
+//! Numbers as decimal digits: scaling and rounding without the errors of binary fractions.
+
+use crate::format::RoundingMode;
+
+/// Most digits that the options can ask for on either side of the decimal point.
+pub(crate) const MAX_DIGITS: usize = 100;
+
+/// A number without a sign, as the digits before and after the decimal point.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Decimal {
+    /// Never empty, and without leading zeros.
+    pub(crate) int: String,
+    pub(crate) frac: String,
+}
+
+impl Decimal {
+    pub(crate) fn from_u128(value: u128) -> Decimal {
+        Decimal {
+            int: value.to_string(),
+            frac: String::new(),
+        }
+    }
+
+    /// The shortest digits that stand for `value`, a finite number that is not negative.
+    pub(crate) fn from_f64(value: f64) -> Decimal {
+        let text = format!("{}", value.abs());
+        let (int, frac) = text.split_once('.').unwrap_or((text.as_str(), ""));
+        Decimal {
+            int: int.to_string(),
+            frac: frac.to_string(),
+        }
+    }
+
+    pub(crate) fn is_zero(&self) -> bool {
+        self.int.bytes().chain(self.frac.bytes()).all(|b| b == b'0')
+    }
+
+    pub(crate) fn to_f64(&self) -> f64 {
+        format!("{}.{}", self.int, self.frac).parse().unwrap_or(0.0)
+    }
+
+    /// Multiplies by a power of ten.
+    pub(crate) fn shift(&self, power: i32) -> Decimal {
+        let by = power.unsigned_abs() as usize;
+        let digits = format!("{}{}", self.int, self.frac);
+        let (digits, point) = if power >= 0 {
+            let zeros = by.saturating_sub(self.frac.len());
+            (
+                format!("{}{}", digits, "0".repeat(zeros)),
+                self.int.len() + by,
+            )
+        } else {
+            let zeros = (by + 1).saturating_sub(self.int.len());
+            let point = self.int.len() + zeros - by;
+            (format!("{}{}", "0".repeat(zeros), digits), point)
+        };
+        Decimal::from_digits(&digits, point)
+    }
+
+    fn from_digits(digits: &str, point: usize) -> Decimal {
+        let int = digits[..point].trim_start_matches('0');
+        Decimal {
+            int: if int.is_empty() { "0" } else { int }.to_string(),
+            frac: digits[point..].to_string(),
+        }
+    }
+
+    /// Divides by `divisor`, exactly when that is a power of ten.
+    pub(crate) fn divide(&self, divisor: f64) -> Decimal {
+        let text = format!("{}", divisor);
+        match text.strip_prefix('1') {
+            Some(zeros) if zeros.bytes().all(|b| b == b'0') => self.shift(-(zeros.len() as i32)),
+            _ => Decimal::from_f64(self.to_f64() / divisor),
+        }
+    }
+
+    /// Rounds to at most `max_frac` digits after the point. `negative` is the sign of the number,
+    /// for the modes where it matters.
+    pub(crate) fn round(&self, max_frac: usize, mode: RoundingMode, negative: bool) -> Decimal {
+        if self.frac.len() <= max_frac {
+            return self.clone();
+        }
+        let digits = format!("{}{}", self.int, &self.frac[..max_frac]);
+        let rest = &self.frac[max_frac..];
+        let rest_is_zero = rest.bytes().all(|b| b == b'0');
+        let half = rest.as_bytes()[0]
+            .cmp(&b'5')
+            .then(if rest[1..].bytes().all(|b| b == b'0') {
+                std::cmp::Ordering::Equal
+            } else {
+                std::cmp::Ordering::Greater
+            });
+        let odd = digits.as_bytes()[digits.len() - 1] % 2 == 1;
+        let up = match mode {
+            RoundingMode::HalfExpand => half.is_ge(),
+            RoundingMode::HalfEven => half.is_gt() || (half.is_eq() && odd),
+            RoundingMode::Floor => negative && !rest_is_zero,
+            RoundingMode::Ceil => !negative && !rest_is_zero,
+            RoundingMode::Trunc => false,
+        };
+        let digits = if up { add_one(&digits) } else { digits };
+        Decimal::from_digits(&digits, digits.len() - max_frac)
+    }
+
+    /// Drops zeros at the end, or adds some, to have at least `min_frac` digits after the point.
+    pub(crate) fn with_min_frac(mut self, min_frac: usize) -> Decimal {
+        let kept = self.frac.trim_end_matches('0').len().max(min_frac);
+        if kept < self.frac.len() {
+            self.frac.truncate(kept);
+        } else {
+            let zeros = kept - self.frac.len();
+            self.frac.push_str(&"0".repeat(zeros));
+        }
+        self
+    }
+
+    /// How many digits after the point keep two that count, as compact numbers show.
+    pub(crate) fn two_digits(&self) -> usize {
+        if self.int.len() > 1 {
+            return 0;
+        }
+        if self.int != "0" {
+            return 1;
+        }
+        let zeros = self.frac.len() - self.frac.trim_start_matches('0').len();
+        if zeros == self.frac.len() {
+            0
+        } else {
+            zeros + 2
+        }
+    }
+}
+
+impl std::fmt::Display for Decimal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.int)?;
+        if !self.frac.is_empty() {
+            write!(f, ".{}", self.frac)?;
+        }
+        Ok(())
+    }
+}
+
+/// Adds one to the last digit.
+fn add_one(digits: &str) -> String {
+    let kept = digits.trim_end_matches('9');
+    let nines = digits.len() - kept.len();
+    let mut out = match kept.chars().last() {
+        Some(last) => {
+            let next = (last as u8 + 1) as char;
+            format!("{}{}", &kept[..kept.len() - 1], next)
+        }
+        None => "1".to_string(),
+    };
+    out.push_str(&"0".repeat(nines));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn round(value: f64, digits: usize, mode: RoundingMode, negative: bool) -> String {
+        Decimal::from_f64(value)
+            .round(digits, mode, negative)
+            .to_string()
+    }
+
+    #[test]
+    fn halves_are_those_of_the_decimal_digits() {
+        let mode = RoundingMode::HalfExpand;
+        let cases = [
+            (1.005, "1.01"),
+            (1.255, "1.26"),
+            (0.285, "0.29"),
+            (1.115, "1.12"),
+            (8.345, "8.35"),
+            (0.994, "0.99"),
+            (0.995, "1.00"),
+            (99.999, "100.00"),
+        ];
+        for (value, want) in cases {
+            assert_eq!(round(value, 2, mode, false), want, "{}", value);
+        }
+        assert_eq!(round(9.5, 0, mode, false), "10");
+        assert_eq!(round(0.4, 0, mode, false), "0");
+    }
+
+    #[test]
+    fn the_other_modes() {
+        let cases = [
+            (RoundingMode::HalfEven, false, 0.125, "0.12"),
+            (RoundingMode::HalfEven, false, 0.375, "0.38"),
+            (RoundingMode::HalfEven, false, 0.12501, "0.13"),
+            (RoundingMode::Floor, false, 0.129, "0.12"),
+            (RoundingMode::Floor, true, 0.121, "0.13"),
+            (RoundingMode::Ceil, false, 0.121, "0.13"),
+            (RoundingMode::Ceil, true, 0.129, "0.12"),
+            (RoundingMode::Trunc, true, 0.129, "0.12"),
+        ];
+        for (mode, negative, value, want) in cases {
+            assert_eq!(round(value, 2, mode, negative), want, "{:?} {}", mode, value);
+        }
+    }
+
+    #[test]
+    fn shifting_moves_the_point() {
+        let d = Decimal::from_f64(12.5);
+        for (power, want) in [
+            (0, "12.5"),
+            (1, "125"),
+            (3, "12500"),
+            (-1, "1.25"),
+            (-4, "0.00125"),
+        ] {
+            assert_eq!(d.shift(power).to_string(), want);
+        }
+        assert_eq!(Decimal::from_f64(0.07).shift(2).to_string(), "7");
+        assert_eq!(d.divide(1000.0).to_string(), "0.0125");
+        assert_eq!(d.divide(2.0).to_string(), "6.25");
+    }
+
+    #[test]
+    fn large_numbers_keep_their_digits() {
+        let d = Decimal::from_f64(1e300);
+        assert_eq!(d.int.len(), 301);
+        assert_eq!(d.round(12, RoundingMode::HalfExpand, false), d);
+    }
+}

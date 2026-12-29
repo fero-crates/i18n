@@ -1,9 +1,9 @@
 //! CLDR / UTS #35 Plural Rules engine supporting cardinal, ordinal, and range plural categories
 //! with exact plural operands (`n, i, v, w, f, t, e`).
 
-use std::fmt;
+use std::{fmt, ops::RangeInclusive};
 
-use crate::locale::Locale;
+use crate::{format::Decimal, locale::Locale};
 
 /// CLDR plural category.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -127,40 +127,44 @@ impl PluralOperands {
         PluralOperands::from_decimal_str(&s)
     }
 
-    /// Builds exact operands from a decimal representation such as `"1.00"` or `"12.340"`.
+    /// Builds exact operands from a decimal representation such as `"1.00"` or `"12.340"`. With an
+    /// exponent (`"1.2e6"`) the number is the whole value and `e` the exponent.
     pub fn from_decimal_str(raw: &str) -> PluralOperands {
         let s = raw.trim().trim_start_matches(['+', '-']);
         let (mantissa, exp) = s.find(['e', 'E']).map_or((s, 0), |pos| {
             (&s[..pos], s[pos + 1..].parse::<i32>().unwrap_or(0))
         });
-        let (int_str, frac_str) = mantissa.find('.').map_or((mantissa, ""), |pos| {
-            (&mantissa[..pos], &mantissa[pos + 1..])
-        });
-
-        let i = int_str.parse::<u64>().unwrap_or(0);
-        let v = frac_str.len();
-        let f = if frac_str.is_empty() {
-            0
-        } else {
-            frac_str.parse::<u64>().unwrap_or(0)
+        let (int, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+        let number = Decimal {
+            int: int.to_string(),
+            frac: frac.to_string(),
         };
-        let trimmed_frac = frac_str.trim_end_matches('0');
-        let w = trimmed_frac.len();
-        let t = if trimmed_frac.is_empty() {
-            0
-        } else {
-            trimmed_frac.parse::<u64>().unwrap_or(0)
-        };
-        let n = s.parse::<f64>().unwrap_or(i as f64).abs();
+        // (More digits than any number has would only take memory.)
+        let number = number.shift(exp.clamp(-400, 400));
+        let trimmed = number.frac.trim_end_matches('0');
         PluralOperands {
-            n,
-            i,
-            v,
-            w,
-            f,
-            t,
+            n: s.parse::<f64>().unwrap_or(0.0).abs(),
+            i: last_digits(&number.int),
+            v: number.frac.len(),
+            w: trimmed.len(),
+            f: last_digits(&number.frac),
+            t: last_digits(trimmed),
             e: exp,
         }
+    }
+}
+
+/// The value of `digits`. The rules only look at the last digits of a large number, so of one that
+/// does not fit those are kept, above a power of ten that tells it from a small one.
+fn last_digits(digits: &str) -> u64 {
+    match digits.len().checked_sub(18) {
+        None | Some(0) => digits.parse().unwrap_or(0),
+        Some(at) if digits.is_char_boundary(at) => {
+            let large = digits[..at].bytes().any(|b| b != b'0');
+            let last: u64 = digits[at..].parse().unwrap_or(0);
+            last + if large { 1_000_000_000_000_000_000 } else { 0 }
+        }
+        Some(_) => 0,
     }
 }
 
@@ -230,413 +234,414 @@ impl PluralRules {
     }
 }
 
+/// The conditions of the CLDR rules on plural operands.
+struct Rule(PluralOperands);
+
+impl Rule {
+    /// `n % modulus` is one of `values` (`modulus` 0: `n` itself).
+    fn n(&self, modulus: u64, values: RangeInclusive<u64>) -> bool {
+        self.0.t == 0 && self.i(modulus, values)
+    }
+
+    fn i(&self, modulus: u64, values: RangeInclusive<u64>) -> bool {
+        values.contains(&remainder(self.0.i, modulus))
+    }
+
+    fn f(&self, modulus: u64, values: RangeInclusive<u64>) -> bool {
+        values.contains(&remainder(self.0.f, modulus))
+    }
+
+    fn t(&self, modulus: u64, values: RangeInclusive<u64>) -> bool {
+        values.contains(&remainder(self.0.t, modulus))
+    }
+
+    /// No fraction digits are shown.
+    fn whole(&self) -> bool {
+        self.0.v == 0
+    }
+
+    /// `1` without fraction digits.
+    fn only_one(&self) -> bool {
+        self.0.i == 1 && self.0.v == 0
+    }
+
+    /// The "many" of the Romance languages: *un million de*.
+    fn millions(&self) -> bool {
+        let e = self.0.e;
+        (e == 0 && self.0.i != 0 && self.0.i % 1_000_000 == 0 && self.0.v == 0)
+            || !(0..=5).contains(&e)
+    }
+}
+
+fn remainder(value: u64, modulus: u64) -> u64 {
+    if modulus == 0 { value } else { value % modulus }
+}
+
+/// The category of the first condition that holds.
+fn first_of(cases: &[(bool, PluralCategory)]) -> PluralCategory {
+    cases
+        .iter()
+        .find(|(holds, _)| *holds)
+        .map_or(PluralCategory::Other, |(_, category)| *category)
+}
+
+/// CLDR `plurals.xml`.
 fn select_cardinal(lang: &str, region: Option<&str>, op: PluralOperands) -> PluralCategory {
-    let i = op.i;
-    let v = op.v;
-    let f = op.f;
-    let n = op.n;
-    let e = op.e;
-    let i10 = i % 10;
-    let i100 = i % 100;
-    let n100 = n % 100.0;
+    use PluralCategory::{Few, Many, One, Other, Two, Zero};
 
+    let r = Rule(op);
     match lang {
-        // Languages without grammatical plural distinction
-        "zh" | "ja" | "ko" | "vi" | "th" | "id" | "ms" | "my" | "lo" | "km" | "bo" | "dz"
-        | "jv" | "su" => PluralCategory::Other,
-
-        // Germanic / standard singular-plural: i = 1 and v = 0 -> one
-        "en" | "de" | "nl" | "sv" | "da" | "no" | "nb" | "nn" | "fi" | "et" | "hu" | "el"
-        | "tr" | "eu" | "bg" | "sw" | "ur" | "ta" | "te" | "ml" | "kn" | "mr" | "ne" | "sq"
-        | "ka" | "kk" | "az" | "af" => {
-            if i == 1 && v == 0 {
-                PluralCategory::One
-            } else {
-                PluralCategory::Other
-            }
+        "bm" | "bo" | "dz" | "id" | "ig" | "ii" | "ja" | "jv" | "ko" | "km" | "lo" | "ms"
+        | "my" | "sah" | "sg" | "su" | "th" | "to" | "vi" | "wo" | "yo" | "yue" | "zh" => Other,
+        "am" | "as" | "bn" | "doi" | "fa" | "gu" | "hi" | "kn" | "kok" | "pcm" | "zu" => {
+            first_of(&[(r.i(0, 0..=0) || r.n(0, 1..=1), One)])
         }
-
-        // Italian, Catalan: i = 1 and v = 0 -> one; compact million -> many
-        "it" | "ca" => {
-            if i == 1 && v == 0 {
-                PluralCategory::One
-            } else if e == 0 && i != 0 && i % 1_000_000 == 0 && v == 0 {
-                PluralCategory::Many
-            } else {
-                PluralCategory::Other
-            }
+        "ff" | "hy" | "kab" => first_of(&[(r.i(0, 0..=1), One)]),
+        "ast" | "de" | "en" | "et" | "fi" | "fy" | "gl" | "ia" | "ie" | "io" | "lij" | "nl"
+        | "sc" | "sv" | "sw" | "ur" | "yi" => first_of(&[(r.only_one(), One)]),
+        "si" => first_of(&[(r.n(0, 0..=1) || (r.i(0, 0..=0) && r.f(0, 1..=1)), One)]),
+        "ak" | "guw" | "ln" | "mg" | "nso" | "pa" | "ti" | "wa" => {
+            first_of(&[(r.n(0, 0..=1), One)])
         }
-
-        // Spanish: n = 1 -> one; compact million -> many
-        "es" => {
-            if n == 1.0 {
-                PluralCategory::One
-            } else if e == 0 && i != 0 && i % 1_000_000 == 0 && v == 0 {
-                PluralCategory::Many
+        "tzm" => first_of(&[(r.n(0, 0..=1) || r.n(0, 11..=99), One)]),
+        "da" => first_of(&[(r.n(0, 1..=1) || (op.t != 0 && r.i(0, 0..=1)), One)]),
+        "is" => first_of(&[(
+            (op.t == 0 && r.i(10, 1..=1) && !r.i(100, 11..=11))
+                || (r.t(10, 1..=1) && !r.t(100, 11..=11)),
+            One,
+        )]),
+        "mk" => first_of(&[(
+            (r.whole() && r.i(10, 1..=1) && !r.i(100, 11..=11))
+                || (r.f(10, 1..=1) && !r.f(100, 11..=11)),
+            One,
+        )]),
+        "fil" | "tl" | "ceb" => first_of(&[(
+            if r.whole() {
+                r.i(0, 1..=3) || !matches!(op.i % 10, 4 | 6 | 9)
             } else {
-                PluralCategory::Other
-            }
+                !matches!(op.f % 10, 4 | 6 | 9)
+            },
+            One,
+        )]),
+        "lv" | "prg" => first_of(&[
+            (
+                r.n(10, 0..=0) || r.n(100, 11..=19) || (op.v == 2 && r.f(100, 11..=19)),
+                Zero,
+            ),
+            (
+                (r.n(10, 1..=1) && !r.n(100, 11..=11))
+                    || (op.v == 2 && r.f(10, 1..=1) && !r.f(100, 11..=11))
+                    || (op.v != 2 && r.f(10, 1..=1)),
+                One,
+            ),
+        ]),
+        "lag" => first_of(&[(r.n(0, 0..=0), Zero), (r.i(0, 0..=1), One)]),
+        "blo" | "ksh" | "cv" => first_of(&[(r.n(0, 0..=0), Zero), (r.n(0, 1..=1), One)]),
+        "he" | "iw" => first_of(&[
+            (r.only_one() || (r.i(0, 0..=0) && !r.whole()), One),
+            (r.whole() && r.i(0, 2..=2), Two),
+        ]),
+        "iu" | "naq" | "sat" | "se" | "sma" | "smi" | "smj" | "smn" | "sms" => {
+            first_of(&[(r.n(0, 1..=1), One), (r.n(0, 2..=2), Two)])
         }
-
-        // French: i = 0,1 -> one; compact million -> many
-        "fr" => {
-            if i == 0 || i == 1 {
-                PluralCategory::One
-            } else if e == 0 && i != 0 && i % 1_000_000 == 0 && v == 0 {
-                PluralCategory::Many
-            } else {
-                PluralCategory::Other
-            }
+        "shi" => first_of(&[(r.i(0, 0..=0) || r.n(0, 1..=1), One), (r.n(0, 2..=10), Few)]),
+        "ro" | "mo" => first_of(&[
+            (r.only_one(), One),
+            (!r.whole() || r.n(0, 0..=0) || r.n(100, 1..=19), Few),
+        ]),
+        "sr" | "hr" | "bs" | "sh" => first_of(&[
+            (
+                (r.whole() && r.i(10, 1..=1) && !r.i(100, 11..=11))
+                    || (r.f(10, 1..=1) && !r.f(100, 11..=11)),
+                One,
+            ),
+            (
+                (r.whole() && r.i(10, 2..=4) && !r.i(100, 12..=14))
+                    || (r.f(10, 2..=4) && !r.f(100, 12..=14)),
+                Few,
+            ),
+        ]),
+        "fr" => first_of(&[(r.i(0, 0..=1), One), (r.millions(), Many)]),
+        "pt" if region != Some("PT") => first_of(&[(r.i(0, 0..=1), One), (r.millions(), Many)]),
+        "ca" | "it" | "lld" | "pt" | "scn" | "vec" => {
+            first_of(&[(r.only_one(), One), (r.millions(), Many)])
         }
-
-        // Portuguese (BR uses i = 0..1 -> one; PT uses i = 1 && v = 0 -> one)
-        "pt" => {
-            if region == Some("PT") {
-                if i == 1 && v == 0 {
-                    PluralCategory::One
-                } else if e == 0 && i != 0 && i % 1_000_000 == 0 && v == 0 {
-                    PluralCategory::Many
-                } else {
-                    PluralCategory::Other
-                }
-            } else if i == 0 || i == 1 {
-                PluralCategory::One
-            } else if e == 0 && i != 0 && i % 1_000_000 == 0 && v == 0 {
-                PluralCategory::Many
-            } else {
-                PluralCategory::Other
-            }
-        }
-
-        // Hindi, Persian, Bengali, Gujarati, Punjabi, Amharic, Armenian: i = 0 or n = 1 -> one
-        "hi" | "fa" | "bn" | "gu" | "pa" | "am" | "hy" | "as" => {
-            if i == 0 || n == 1.0 {
-                PluralCategory::One
-            } else {
-                PluralCategory::Other
-            }
-        }
-
-        // East Slavic (Russian, Ukrainian): complex mod 10 / mod 100
-        "ru" | "uk" => {
-            if v == 0 && i10 == 1 && i100 != 11 {
-                PluralCategory::One
-            } else if v == 0 && (2..=4).contains(&i10) && !(12..=14).contains(&i100) {
-                PluralCategory::Few
-            } else if (v == 0 && i10 == 0)
-                || (v == 0 && (5..=9).contains(&i10))
-                || (v == 0 && (11..=14).contains(&i100))
-            {
-                PluralCategory::Many
-            } else {
-                PluralCategory::Other
-            }
-        }
-
-        // Belarusian
-        "be" => {
-            let n10 = n % 10.0;
-            if n10 == 1.0 && n100 != 11.0 {
-                PluralCategory::One
-            } else if (2.0..=4.0).contains(&n10)
-                && n.fract() == 0.0
-                && !(12.0..=14.0).contains(&n100)
-            {
-                PluralCategory::Few
-            } else if n10 == 0.0
-                || ((5.0..=9.0).contains(&n10) && n.fract() == 0.0)
-                || ((11.0..=14.0).contains(&n100) && n.fract() == 0.0)
-            {
-                PluralCategory::Many
-            } else {
-                PluralCategory::Other
-            }
-        }
-
-        // Polish
-        "pl" => {
-            if i == 1 && v == 0 {
-                PluralCategory::One
-            } else if v == 0 && (2..=4).contains(&i10) && !(12..=14).contains(&i100) {
-                PluralCategory::Few
-            } else if (v == 0 && i != 1 && (0..=1).contains(&i10))
-                || (v == 0 && (5..=9).contains(&i10))
-                || (v == 0 && (12..=14).contains(&i100))
-            {
-                PluralCategory::Many
-            } else {
-                PluralCategory::Other
-            }
-        }
-
-        // Czech, Slovak
-        "cs" | "sk" => {
-            if i == 1 && v == 0 {
-                PluralCategory::One
-            } else if (2..=4).contains(&i) && v == 0 {
-                PluralCategory::Few
-            } else if v != 0 {
-                PluralCategory::Many
-            } else {
-                PluralCategory::Other
-            }
-        }
-
-        // Serbian, Croatian, Bosnian
-        "sr" | "hr" | "bs" => {
-            let f10 = f % 10;
-            let f100 = f % 100;
-            if (v == 0 && i10 == 1 && i100 != 11) || (f10 == 1 && f100 != 11) {
-                PluralCategory::One
-            } else if (v == 0 && (2..=4).contains(&i10) && !(12..=14).contains(&i100))
-                || ((2..=4).contains(&f10) && !(12..=14).contains(&f100))
-            {
-                PluralCategory::Few
-            } else {
-                PluralCategory::Other
-            }
-        }
-
-        // Slovenian
-        "sl" => {
-            if v == 0 && i100 == 1 {
-                PluralCategory::One
-            } else if v == 0 && i100 == 2 {
-                PluralCategory::Two
-            } else if (v == 0 && (3..=4).contains(&i100)) || v != 0 {
-                PluralCategory::Few
-            } else {
-                PluralCategory::Other
-            }
-        }
-
-        // Romanian
-        "ro" => {
-            if i == 1 && v == 0 {
-                PluralCategory::One
-            } else if v != 0
-                || n == 0.0
-                || (n != 1.0 && (1.0..=19.0).contains(&n100) && n.fract() == 0.0)
-            {
-                PluralCategory::Few
-            } else {
-                PluralCategory::Other
-            }
-        }
-
-        // Lithuanian
-        "lt" => {
-            let n10 = n % 10.0;
-            if n10 == 1.0 && !(11.0..=19.0).contains(&n100) {
-                PluralCategory::One
-            } else if (2.0..=9.0).contains(&n10)
-                && n.fract() == 0.0
-                && !(11.0..=19.0).contains(&n100)
-            {
-                PluralCategory::Few
-            } else if f != 0 {
-                PluralCategory::Many
-            } else {
-                PluralCategory::Other
-            }
-        }
-
-        // Latvian
-        "lv" => {
-            let f10 = f % 10;
-            let f100 = f % 100;
-            if (n % 10.0 == 0.0)
-                || ((11.0..=19.0).contains(&n100) && n.fract() == 0.0)
-                || (v == 2 && (11..=19).contains(&f100))
-            {
-                PluralCategory::Zero
-            } else if (n % 10.0 == 1.0 && n100 != 11.0)
-                || (v == 2 && f10 == 1 && f100 != 11)
-                || (v != 2 && f10 == 1)
-            {
-                PluralCategory::One
-            } else {
-                PluralCategory::Other
-            }
-        }
-
-        // Hebrew
-        "he" => {
-            if (i == 1 && v == 0) || (i == 0 && v != 0) {
-                PluralCategory::One
-            } else if i == 2 && v == 0 {
-                PluralCategory::Two
-            } else {
-                PluralCategory::Other
-            }
-        }
-
-        // Arabic (full 6 CLDR categories)
-        "ar" => {
-            if n == 0.0 {
-                PluralCategory::Zero
-            } else if n == 1.0 {
-                PluralCategory::One
-            } else if n == 2.0 {
-                PluralCategory::Two
-            } else if (3.0..=10.0).contains(&n100) && n.fract() == 0.0 {
-                PluralCategory::Few
-            } else if (11.0..=99.0).contains(&n100) && n.fract() == 0.0 {
-                PluralCategory::Many
-            } else {
-                PluralCategory::Other
-            }
-        }
-
-        // Irish
-        "ga" => {
-            if n == 1.0 {
-                PluralCategory::One
-            } else if n == 2.0 {
-                PluralCategory::Two
-            } else if (3.0..=6.0).contains(&n) && n.fract() == 0.0 {
-                PluralCategory::Few
-            } else if (7.0..=10.0).contains(&n) && n.fract() == 0.0 {
-                PluralCategory::Many
-            } else {
-                PluralCategory::Other
-            }
-        }
-
-        // Welsh
-        "cy" => {
-            if n == 0.0 {
-                PluralCategory::Zero
-            } else if n == 1.0 {
-                PluralCategory::One
-            } else if n == 2.0 {
-                PluralCategory::Two
-            } else if n == 3.0 {
-                PluralCategory::Few
-            } else if n == 6.0 {
-                PluralCategory::Many
-            } else {
-                PluralCategory::Other
-            }
-        }
-
-        // Default fallback (singular = 1)
-        _ => {
-            if i == 1 && v == 0 {
-                PluralCategory::One
-            } else {
-                PluralCategory::Other
-            }
-        }
+        "es" => first_of(&[(r.n(0, 1..=1), One), (r.millions(), Many)]),
+        "gd" => first_of(&[
+            (r.n(0, 1..=1) || r.n(0, 11..=11), One),
+            (r.n(0, 2..=2) || r.n(0, 12..=12), Two),
+            (r.n(0, 3..=10) || r.n(0, 13..=19), Few),
+        ]),
+        "sl" => first_of(&[
+            (r.whole() && r.i(100, 1..=1), One),
+            (r.whole() && r.i(100, 2..=2), Two),
+            (!r.whole() || r.i(100, 3..=4), Few),
+        ]),
+        "dsb" | "hsb" => first_of(&[
+            ((r.whole() && r.i(100, 1..=1)) || r.f(100, 1..=1), One),
+            ((r.whole() && r.i(100, 2..=2)) || r.f(100, 2..=2), Two),
+            ((r.whole() && r.i(100, 3..=4)) || r.f(100, 3..=4), Few),
+        ]),
+        "cs" | "sk" => first_of(&[
+            (r.only_one(), One),
+            (r.whole() && r.i(0, 2..=4), Few),
+            (!r.whole(), Many),
+        ]),
+        "pl" => first_of(&[
+            (r.only_one(), One),
+            (r.whole() && r.i(10, 2..=4) && !r.i(100, 12..=14), Few),
+            (r.whole(), Many),
+        ]),
+        "be" => first_of(&[
+            (r.n(10, 1..=1) && !r.n(100, 11..=11), One),
+            (r.n(10, 2..=4) && !r.n(100, 12..=14), Few),
+            (op.t == 0, Many),
+        ]),
+        "ru" | "uk" => first_of(&[
+            (r.whole() && r.i(10, 1..=1) && !r.i(100, 11..=11), One),
+            (r.whole() && r.i(10, 2..=4) && !r.i(100, 12..=14), Few),
+            (r.whole(), Many),
+        ]),
+        "lt" => first_of(&[
+            (r.n(10, 1..=1) && !r.n(100, 11..=19), One),
+            (r.n(10, 2..=9) && !r.n(100, 11..=19), Few),
+            (op.f != 0, Many),
+        ]),
+        "br" => first_of(&[
+            (r.n(10, 1..=1) && !matches!(op.i % 100, 11 | 71 | 91), One),
+            (r.n(10, 2..=2) && !matches!(op.i % 100, 12 | 72 | 92), Two),
+            (
+                op.t == 0
+                    && matches!(op.i % 10, 3 | 4 | 9)
+                    && !matches!(op.i % 100, 10..=19 | 70..=79 | 90..=99),
+                Few,
+            ),
+            (op.i != 0 && r.n(1_000_000, 0..=0), Many),
+        ]),
+        "mt" => first_of(&[
+            (r.n(0, 1..=1), One),
+            (r.n(0, 2..=2), Two),
+            (r.n(0, 0..=0) || r.n(100, 3..=10), Few),
+            (r.n(100, 11..=19), Many),
+        ]),
+        "ga" => first_of(&[
+            (r.n(0, 1..=1), One),
+            (r.n(0, 2..=2), Two),
+            (r.n(0, 3..=6), Few),
+            (r.n(0, 7..=10), Many),
+        ]),
+        "gv" => first_of(&[
+            (r.whole() && r.i(10, 1..=1), One),
+            (r.whole() && r.i(10, 2..=2), Two),
+            (r.whole() && r.i(20, 0..=0), Few),
+            (!r.whole(), Many),
+        ]),
+        "kw" => first_of(&[
+            (r.n(0, 0..=0), Zero),
+            (r.n(0, 1..=1), One),
+            (
+                (op.t == 0 && matches!(op.i % 100, 2 | 22 | 42 | 62 | 82))
+                    || (r.n(1000, 0..=0)
+                        && (r.n(100_000, 1000..=20_000)
+                            || matches!(op.i % 100_000, 40_000 | 60_000 | 80_000)))
+                    || (op.i != 0 && r.n(1_000_000, 100_000..=100_000)),
+                Two,
+            ),
+            (
+                op.t == 0 && matches!(op.i % 100, 3 | 23 | 43 | 63 | 83),
+                Few,
+            ),
+            (
+                op.t == 0 && op.i != 1 && matches!(op.i % 100, 1 | 21 | 41 | 61 | 81),
+                Many,
+            ),
+        ]),
+        "ar" | "ars" => first_of(&[
+            (r.n(0, 0..=0), Zero),
+            (r.n(0, 1..=1), One),
+            (r.n(0, 2..=2), Two),
+            (r.n(100, 3..=10), Few),
+            (r.n(100, 11..=99), Many),
+        ]),
+        "cy" => first_of(&[
+            (r.n(0, 0..=0), Zero),
+            (r.n(0, 1..=1), One),
+            (r.n(0, 2..=2), Two),
+            (r.n(0, 3..=3), Few),
+            (r.n(0, 6..=6), Many),
+        ]),
+        // Most other languages have a singular for the number one, however it is written.
+        _ => first_of(&[(r.n(0, 1..=1), One)]),
     }
 }
 
+/// CLDR `ordinals.xml`.
 fn select_ordinal(lang: &str, op: PluralOperands) -> PluralCategory {
-    let i = op.i;
-    let i10 = i % 10;
-    let i100 = i % 100;
+    use PluralCategory::{Few, Many, One, Other, Two, Zero};
 
+    let r = Rule(op);
+    if op.t != 0 {
+        return Other;
+    }
+    let (i, i10, i100) = (op.i, op.i % 10, op.i % 100);
     match lang {
-        "en" => {
-            if i10 == 1 && i100 != 11 {
-                PluralCategory::One
-            } else if i10 == 2 && i100 != 12 {
-                PluralCategory::Two
-            } else if i10 == 3 && i100 != 13 {
-                PluralCategory::Few
-            } else {
-                PluralCategory::Other
-            }
+        "en" => first_of(&[
+            (i10 == 1 && i100 != 11, One),
+            (i10 == 2 && i100 != 12, Two),
+            (i10 == 3 && i100 != 13, Few),
+        ]),
+        "sv" => first_of(&[(matches!(i10, 1 | 2) && !matches!(i100, 11 | 12), One)]),
+        "bal" | "fil" | "fr" | "ga" | "hy" | "lo" | "mo" | "ms" | "ro" | "tl" | "vi" => {
+            first_of(&[(i == 1, One)])
         }
-        "fr" | "vi" | "hy" | "ga" | "ro" | "ms" | "lo" => {
-            if i == 1 {
-                PluralCategory::One
-            } else {
-                PluralCategory::Other
-            }
-        }
-        "sv" => {
-            if (i10 == 1 || i10 == 2) && i100 != 11 && i100 != 12 {
-                PluralCategory::One
-            } else {
-                PluralCategory::Other
-            }
-        }
-        "it" => {
-            if matches!(i, 8 | 11 | 80 | 800) {
-                PluralCategory::Many
-            } else {
-                PluralCategory::Other
-            }
-        }
-        "uk" => {
-            if i10 == 3 && i100 != 13 {
-                PluralCategory::Few
-            } else {
-                PluralCategory::Other
-            }
-        }
-        "hu" => {
-            if i == 1 || i == 5 {
-                PluralCategory::One
-            } else {
-                PluralCategory::Other
-            }
-        }
-        "ca" => {
-            if i == 1 || i == 3 {
-                PluralCategory::One
-            } else if i == 2 {
-                PluralCategory::Two
-            } else if i == 4 {
-                PluralCategory::Few
-            } else {
-                PluralCategory::Other
-            }
-        }
-        "hi" => {
-            if i == 1 {
-                PluralCategory::One
-            } else if i == 2 || i == 3 {
-                PluralCategory::Two
-            } else if i == 4 {
-                PluralCategory::Few
-            } else if i == 6 {
-                PluralCategory::Many
-            } else {
-                PluralCategory::Other
-            }
-        }
-        "cy" => {
-            if matches!(i, 0 | 7 | 8 | 9) {
-                PluralCategory::Zero
-            } else if i == 1 {
-                PluralCategory::One
-            } else if i == 2 {
-                PluralCategory::Two
-            } else if i == 3 || i == 4 {
-                PluralCategory::Few
-            } else if i == 5 || i == 6 {
-                PluralCategory::Many
-            } else {
-                PluralCategory::Other
-            }
-        }
-        _ => PluralCategory::Other,
+        "hu" => first_of(&[(matches!(i, 1 | 5), One)]),
+        "ne" => first_of(&[(r.i(0, 1..=4), One)]),
+        "be" => first_of(&[(matches!(i10, 2 | 3) && !matches!(i100, 12 | 13), Few)]),
+        "uk" => first_of(&[(i10 == 3 && i100 != 13, Few)]),
+        "tk" => first_of(&[(matches!(i10, 6 | 9) || i == 10, Few)]),
+        "kk" => first_of(&[(matches!(i10, 6 | 9) || (i10 == 0 && i != 0), Many)]),
+        "it" | "lld" | "sc" | "vec" => first_of(&[(matches!(i, 8 | 11 | 80 | 800), Many)]),
+        "lij" | "scn" => first_of(&[(matches!(i, 8 | 11 | 80..=89 | 800..=899), Many)]),
+        "ka" => first_of(&[
+            (i == 1, One),
+            (i == 0 || matches!(i100, 2..=20 | 40 | 60 | 80), Many),
+        ]),
+        "sq" => first_of(&[(i == 1, One), (i10 == 4 && i100 != 14, Many)]),
+        "kw" => first_of(&[
+            (
+                r.i(0, 1..=4) || matches!(i100, 1..=4 | 21..=24 | 41..=44 | 61..=64 | 81..=84),
+                One,
+            ),
+            (i == 5 || i100 == 5, Many),
+        ]),
+        "kok" | "mr" => first_of(&[(i == 1, One), (matches!(i, 2 | 3), Two), (i == 4, Few)]),
+        "gd" => first_of(&[
+            (matches!(i, 1 | 11), One),
+            (matches!(i, 2 | 12), Two),
+            (matches!(i, 3 | 13), Few),
+        ]),
+        "ca" => first_of(&[(matches!(i, 1 | 3), One), (i == 2, Two), (i == 4, Few)]),
+        "mk" => first_of(&[
+            (i10 == 1 && i100 != 11, One),
+            (i10 == 2 && i100 != 12, Two),
+            (matches!(i10, 7 | 8) && !matches!(i100, 17 | 18), Many),
+        ]),
+        "az" => first_of(&[
+            (
+                matches!(i10, 1 | 2 | 5 | 7 | 8) || matches!(i100, 20 | 50 | 70 | 80),
+                One,
+            ),
+            (
+                matches!(i10, 3 | 4) || (i100 == 0 && r.i(1000, 100..=900)),
+                Few,
+            ),
+            (i == 0 || i10 == 6 || matches!(i100, 40 | 60 | 90), Many),
+        ]),
+        "gu" | "hi" => first_of(&[
+            (i == 1, One),
+            (matches!(i, 2 | 3), Two),
+            (i == 4, Few),
+            (i == 6, Many),
+        ]),
+        "as" | "bn" => first_of(&[
+            (matches!(i, 1 | 5 | 7..=10), One),
+            (matches!(i, 2 | 3), Two),
+            (i == 4, Few),
+            (i == 6, Many),
+        ]),
+        "or" => first_of(&[
+            (matches!(i, 1 | 5 | 7..=9), One),
+            (matches!(i, 2 | 3), Two),
+            (i == 4, Few),
+            (i == 6, Many),
+        ]),
+        "blo" => first_of(&[(i == 0, Zero), (i == 1, One), (r.i(0, 2..=6), Few)]),
+        "cy" => first_of(&[
+            (i == 0 || r.i(0, 7..=9), Zero),
+            (i == 1, One),
+            (i == 2, Two),
+            (matches!(i, 3 | 4), Few),
+            (matches!(i, 5 | 6), Many),
+        ]),
+        _ => Other,
     }
 }
 
+/// CLDR `pluralRanges.xml`.
 fn select_plural_range(lang: &str, start: PluralCategory, end: PluralCategory) -> PluralCategory {
     match lang {
-        "zh" | "ja" | "ko" | "vi" | "th" | "id" => PluralCategory::Other,
-        "en" | "de" | "nl" | "es" | "it" | "sv" | "da" | "no" | "nb" => PluralCategory::Other,
-        "fr" => match (start, end) {
-            (PluralCategory::One, PluralCategory::One) => PluralCategory::One,
+        // The category of the end
+        "am" | "as" | "be" | "bm" | "bn" | "bo" | "bs" | "da" | "dz" | "gu" | "hi" | "hr"
+        | "hy" | "id" | "ig" | "ii" | "is" | "ja" | "jv" | "km" | "kn" | "ko" | "lo" | "lt"
+        | "ms" | "my" | "pa" | "ru" | "sah" | "sg" | "si" | "sr" | "su" | "th" | "to" | "uk"
+        | "vi" | "wo" | "yo" | "yue" | "zh" | "zu" | "fil" => end,
+        "ak" | "az" | "cs" | "de" | "doi" | "el" | "fa" | "ff" | "gl" | "gsw" | "hu" | "kab"
+        | "kk" | "kok" | "ky" | "lij" | "ln" | "mg" | "ml" | "mn" | "ne" | "nl" | "or" | "pcm"
+        | "pl" | "sc" | "sd" | "sk" | "sq" | "sw" | "ta" | "te" | "ti" | "tk" | "tr" | "ug"
+        | "uz" | "wa" => match (start, end) {
+            (PluralCategory::One, PluralCategory::One) => PluralCategory::Other,
+            _ => end,
+        },
+        "ar" => match (start, end) {
+            (PluralCategory::Zero, PluralCategory::One | PluralCategory::Two) => {
+                PluralCategory::Zero
+            }
+            (PluralCategory::Zero, PluralCategory::Zero)
+            | (PluralCategory::One, PluralCategory::One | PluralCategory::Two)
+            | (PluralCategory::Two, PluralCategory::Two) => PluralCategory::Other,
+            _ => end,
+        },
+        "ga" => match (start, end) {
+            (PluralCategory::One, PluralCategory::One)
+            | (PluralCategory::Two, PluralCategory::Two) => PluralCategory::Other,
+            _ => end,
+        },
+        "cy" => {
+            if start == end {
+                PluralCategory::Other
+            } else {
+                end
+            }
+        }
+        "fr" | "pt" => match end {
+            PluralCategory::Many => PluralCategory::Other,
+            _ => end,
+        },
+        "it" | "scn" => match (start, end) {
+            (_, PluralCategory::Many) | (PluralCategory::One, PluralCategory::One) => {
+                PluralCategory::Other
+            }
+            _ => end,
+        },
+        "he" => match (start, end) {
+            (_, PluralCategory::Two) | (PluralCategory::Other, PluralCategory::One) => {
+                PluralCategory::Other
+            }
+            _ => end,
+        },
+        "ka" => match (start, end) {
+            (PluralCategory::One, PluralCategory::Other) => PluralCategory::One,
             _ => PluralCategory::Other,
         },
-        // Slavic and Arabic generally take the end operand's category
-        "ru" | "uk" | "pl" | "cs" | "sk" | "sr" | "hr" | "ar" => end,
-        _ => end,
+        "lv" => match end {
+            PluralCategory::Zero => PluralCategory::Other,
+            _ => end,
+        },
+        "mr" | "ps" => match start {
+            PluralCategory::Other => PluralCategory::Other,
+            _ => end,
+        },
+        "ro" => match (start, end) {
+            (PluralCategory::Few, PluralCategory::One) => PluralCategory::Few,
+            (PluralCategory::One, PluralCategory::One) => PluralCategory::Other,
+            _ => end,
+        },
+        "sl" => match end {
+            PluralCategory::One => PluralCategory::Few,
+            _ => end,
+        },
+        // English, and the languages without rules
+        _ => PluralCategory::Other,
     }
 }
 

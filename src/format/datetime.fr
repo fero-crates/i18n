@@ -3,7 +3,7 @@
 
 use crate::{
     data::{DateTimeSymbols, LocaleDataProvider, RelativeUnit, StaticDataProvider},
-    format::NumberingSystem,
+    format::{NumberFormatOptions, NumberFormatter, NumberingSystem, SignDisplay},
     locale::Locale,
     plural::{PluralCategory, PluralRuleType, PluralRules},
 };
@@ -251,6 +251,9 @@ pub struct DateTimeFormatter {
     options: DateTimeFormatOptions,
     symbols: DateTimeSymbols,
     default_num_sys: NumberingSystem,
+    /// The time pattern for the clock that the options ask for.
+    clock: Option<String>,
+    join: Option<String>,
 }
 
 impl DateTimeFormatter {
@@ -268,10 +271,19 @@ impl DateTimeFormatter {
         let num_sym = provider.number_symbols(locale);
         let default_num_sys = NumberingSystem::parse(&num_sym.default_numbering_system)
             .unwrap_or(NumberingSystem::Latn);
+        let clock = match (options.time_style, options.hour12) {
+            (Some(style), Some(hour12)) => provider.clock_pattern(locale, style, hour12),
+            _ => None,
+        };
+        let join = options
+            .date_style
+            .and_then(|style| provider.datetime_join(locale, style));
         DateTimeFormatter {
             options,
             symbols: provider.datetime_symbols(locale),
             default_num_sys,
+            clock,
+            join,
         }
     }
 
@@ -295,6 +307,7 @@ impl DateTimeFormatter {
                 TimeStyle::Short => self.symbols.time_short.as_str(),
             };
             let adjusted = match self.options.hour12 {
+                _ if self.clock.is_some() => self.clock.clone().unwrap_or_default(),
                 Some(true) => {
                     let mut s = pat.replace("{HH}", "{h}").replace("{H}", "{h}");
                     if !s.contains("{a}") {
@@ -319,8 +332,9 @@ impl DateTimeFormatter {
 
         let combined = match (date_str, time_str) {
             (Some(d), Some(t)) => self
-                .symbols
-                .datetime_join
+                .join
+                .as_ref()
+                .unwrap_or(&self.symbols.datetime_join)
                 .replace("{date}", &d)
                 .replace("{time}", &t),
             (Some(d), None) => d,
@@ -365,6 +379,7 @@ impl DateTimeFormatter {
             .replace("{H}", &format!("{}", h24))
             .replace("{hh}", &format!("{:02}", h12))
             .replace("{h}", &format!("{}", h12))
+            .replace("{K}", &format!("{}", h24 % 12))
             .replace("{mm}", &format!("{:02}", parts.minute))
             .replace("{m}", &format!("{}", parts.minute))
             .replace("{ss}", &format!("{:02}", parts.second))
@@ -461,24 +476,23 @@ impl RelativeTimeFormatter {
             }
         }
 
-        let abs = value.unsigned_abs();
         let cat = self.plural_rules.select_int(value);
-        let tpl = if value < 0 {
-            if cat == PluralCategory::One {
-                pats.past_one.as_str()
-            } else {
-                pats.past_other.as_str()
-            }
-        } else if cat == PluralCategory::One {
-            pats.future_one.as_str()
-        } else {
-            pats.future_other.as_str()
+        let past = value < 0;
+        let forms = provider.relative_forms(&self.locale, unit, past);
+        let tpl = match (&forms, past, cat) {
+            (Some(forms), _, _) => forms.get(cat),
+            (None, true, PluralCategory::One) => &pats.past_one,
+            (None, true, _) => &pats.past_other,
+            (None, false, PluralCategory::One) => &pats.future_one,
+            (None, false, _) => &pats.future_other,
         };
 
-        let num_sym = provider.number_symbols(&self.locale);
-        let num_sys = NumberingSystem::parse(&num_sym.default_numbering_system)
-            .unwrap_or(NumberingSystem::Latn);
-        let num_str = num_sys.transliterate(&abs.to_string());
+        let number = NumberFormatter::with_provider(
+            &self.locale,
+            NumberFormatOptions::decimal().sign_display(SignDisplay::Never),
+            provider,
+        );
+        let num_str = number.format_int_with_provider(value, provider);
         tpl.replace("{0}", &num_str)
     }
 
@@ -554,13 +568,13 @@ mod tests {
             &Locale::parse("de-DE").unwrap(),
             DateTimeFormatOptions::time(TimeStyle::Short).hour12(true),
         );
-        assert_eq!(de_short.format(&dt), "3:05 PM");
+        assert_eq!(de_short.format(&dt), "03:05 PM");
 
         let de_full = DateTimeFormatter::new(
             &Locale::parse("de-DE").unwrap(),
             DateTimeFormatOptions::time(TimeStyle::Full).hour12(true),
         );
-        assert_eq!(de_full.format(&dt), "3:05:09 PM CET");
+        assert_eq!(de_full.format(&dt), "03:05:09 PM CET");
     }
 
     #[test]

@@ -100,6 +100,7 @@ pub mod plural;
 pub mod pseudo;
 
 mod catalog;
+mod cldr;
 mod error;
 mod locale;
 mod sys_locale;

@@ -2,6 +2,7 @@
 
 mod collator;
 mod datetime;
+mod decimal;
 mod display_names;
 mod list;
 mod number;
@@ -11,6 +12,7 @@ pub use datetime::{
     DateStyle, DateTimeFormatOptions, DateTimeFormatter, DateTimeParts, RelativeTimeFormatter,
     RelativeTimeNumeric, TimeStyle,
 };
+pub(crate) use decimal::{Decimal, MAX_DIGITS};
 pub use display_names::{DisplayNameKind, DisplayNames};
 pub use list::ListFormatter;
 pub use number::{

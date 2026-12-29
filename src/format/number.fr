@@ -1,9 +1,13 @@
 //! Locale-aware decimal, percentage, currency, compact, and unit number formatting.
 
 use crate::{
-    data::{CompactRule, LocaleDataProvider, NumberSymbols, StaticDataProvider},
-    format::{NumberingSystem, RoundingMode},
+    data::{
+        CompactPattern, LocaleDataProvider, NumberPatterns, NumberSymbols, PluralForms,
+        StaticDataProvider,
+    },
+    format::{Decimal, MAX_DIGITS, NumberingSystem, RoundingMode},
     locale::Locale,
+    plural::{PluralCategory, PluralOperands, PluralRuleType, PluralRules},
 };
 
 /// Top-level formatting style for [`NumberFormatter`].
@@ -215,7 +219,12 @@ pub struct NumberFormatter {
     locale: Locale,
     options: NumberFormatOptions,
     symbols: NumberSymbols,
-    compact_rules: Vec<CompactRule>,
+    patterns: NumberPatterns,
+    /// The shortened forms for compact notation.
+    compact: Vec<CompactPattern>,
+    /// The name of the unit or currency in the locale.
+    unit: Option<PluralForms>,
+    currency_symbol: Option<String>,
 }
 
 impl NumberFormatter {
@@ -235,11 +244,36 @@ impl NumberFormatter {
         options: NumberFormatOptions,
         provider: &dyn LocaleDataProvider,
     ) -> NumberFormatter {
+        let symbols = provider.number_symbols(locale);
+        let patterns = provider
+            .number_patterns(locale)
+            .unwrap_or_else(|| patterns_of(&symbols));
+        let compact = match options.style {
+            NumberStyle::Compact(display) => provider
+                .compact_patterns(locale, display)
+                .unwrap_or_else(|| patterns_of_rules(locale, provider, display)),
+            _ => Vec::new(),
+        };
+        let unit = match &options.style {
+            NumberStyle::Unit(unit) => Some(
+                provider
+                    .unit_forms(locale, unit)
+                    .unwrap_or_else(|| unit_symbol(unit)),
+            ),
+            _ => None,
+        };
+        let currency_symbol = match &options.style {
+            NumberStyle::Currency(code) => provider.currency_symbol(locale, code),
+            _ => None,
+        };
         NumberFormatter {
             locale: locale.clone(),
             options,
-            symbols: provider.number_symbols(locale),
-            compact_rules: provider.compact_rules(locale),
+            symbols,
+            patterns,
+            compact,
+            unit,
+            currency_symbol,
         }
     }
 
@@ -262,54 +296,9 @@ impl NumberFormatter {
         value: i64,
         provider: &dyn LocaleDataProvider,
     ) -> String {
-        let abs_u64 = value.unsigned_abs();
-        if let NumberStyle::Compact(_) = &self.options.style {
-            let abs_f64 = abs_u64 as f64;
-            if self
-                .compact_rules
-                .iter()
-                .any(|rule| abs_f64 >= rule.threshold)
-            {
-                return self.format_with_provider(value as f64, provider);
-            }
-        }
-
-        let eff_neg = value < 0;
-        let is_zero = value == 0;
-        let (int_raw, min_f) = match &self.options.style {
-            NumberStyle::Decimal | NumberStyle::Compact(_) | NumberStyle::Unit(_) => (
-                abs_u64.to_string(),
-                self.options.min_fraction_digits.unwrap_or(0),
-            ),
-            NumberStyle::Percent => (
-                ((abs_u64 as u128) * 100).to_string(),
-                self.options.min_fraction_digits.unwrap_or(0),
-            ),
-            NumberStyle::Currency(code) => {
-                let meta = StaticDataProvider::currency_meta(code);
-                (
-                    abs_u64.to_string(),
-                    self.options
-                        .min_fraction_digits
-                        .unwrap_or(meta.fraction_digits),
-                )
-            }
-        };
-
-        let formatted_digits = format_int_and_frac(
-            &int_raw,
-            "",
-            self.options.min_integer_digits.max(1),
-            min_f,
-            self.options.use_grouping,
-            &self.symbols,
-        );
-        self.finish_formatted(
-            &formatted_digits,
-            eff_neg,
-            is_zero,
-            abs_u64 == 1,
-            "",
+        self.format_decimal(
+            &Decimal::from_u128(value.unsigned_abs() as u128),
+            value < 0,
             provider,
         )
     }
@@ -319,111 +308,130 @@ impl NumberFormatter {
         if value.is_nan() {
             return "NaN".to_string();
         }
-        if value.is_infinite() {
-            return if value.is_sign_negative() {
-                format!("{}∞", self.symbols.minus)
-            } else {
-                "∞".to_string()
-            };
-        }
-
         let negative = value.is_sign_negative() && value != 0.0;
-        let abs_raw = if value == 0.0 { 0.0 } else { value.abs() };
-
-        // Determine scaling, default fraction digits, and compact suffix
-        let (scaled, min_f, max_f, compact_suffix) = match &self.options.style {
-            NumberStyle::Decimal => (
-                abs_raw,
-                self.options.min_fraction_digits.unwrap_or(0),
-                self.options.max_fraction_digits.unwrap_or(3),
-                "",
-            ),
-            NumberStyle::Percent => (
-                abs_raw * 100.0,
-                self.options.min_fraction_digits.unwrap_or(0),
-                self.options.max_fraction_digits.unwrap_or(0),
-                "",
-            ),
-            NumberStyle::Currency(code) => {
-                let meta = StaticDataProvider::currency_meta(code);
-                let def = meta.fraction_digits;
-                (
-                    abs_raw,
-                    self.options.min_fraction_digits.unwrap_or(def),
-                    self.options.max_fraction_digits.unwrap_or(def),
-                    "",
-                )
-            }
-            NumberStyle::Compact(disp) => {
-                let mut chosen: Option<&CompactRule> = None;
-                for rule in self.compact_rules.iter() {
-                    if abs_raw >= rule.threshold {
-                        chosen = Some(rule);
-                        break;
-                    }
-                }
-                match chosen {
-                    Some(r) => {
-                        let s = abs_raw / r.divisor;
-                        let def_max = if s < 10.0 { 1 } else { 0 };
-                        let suf = match disp {
-                            CompactDisplay::Short => r.short_suffix,
-                            CompactDisplay::Long => r.long_suffix,
-                        };
-                        (
-                            s,
-                            self.options.min_fraction_digits.unwrap_or(0),
-                            self.options.max_fraction_digits.unwrap_or(def_max),
-                            suf,
-                        )
-                    }
-                    None => (
-                        abs_raw,
-                        self.options.min_fraction_digits.unwrap_or(0),
-                        self.options.max_fraction_digits.unwrap_or(0),
-                        "",
-                    ),
-                }
-            }
-            NumberStyle::Unit(_) => (
-                abs_raw,
-                self.options.min_fraction_digits.unwrap_or(0),
-                self.options.max_fraction_digits.unwrap_or(2),
-                "",
-            ),
-        };
-
-        let signed_scaled = if negative { -scaled } else { scaled };
-        let rounded = round_with_mode(signed_scaled, max_f, self.options.rounding_mode);
-        let is_zero = rounded == 0.0;
-        let abs_rounded = if is_zero { 0.0 } else { rounded.abs() };
-        let eff_neg = negative && !is_zero;
-
-        let formatted_digits = format_unsigned_decimal(
-            abs_rounded,
-            self.options.min_integer_digits.max(1),
-            min_f,
-            max_f,
-            self.options.use_grouping,
-            &self.symbols,
-        );
-        self.finish_formatted(
-            &formatted_digits,
-            eff_neg,
-            is_zero,
-            (abs_rounded - 1.0).abs() < 1e-9,
-            compact_suffix,
-            provider,
-        )
+        if value.is_infinite() {
+            let sign = self.sign(negative, false);
+            return self.finish(sign, "∞", PluralCategory::Other, None, provider);
+        }
+        self.format_decimal(&Decimal::from_f64(value), negative, provider)
     }
 
-    fn finish_formatted(
+    fn format_decimal(
         &self,
-        formatted_digits: &str,
-        eff_neg: bool,
-        is_zero: bool,
-        singular: bool,
-        compact_suffix: &str,
+        value: &Decimal,
+        negative: bool,
+        provider: &dyn LocaleDataProvider,
+    ) -> String {
+        let (min, max) = (
+            self.options.min_fraction_digits,
+            self.options.max_fraction_digits,
+        );
+        let round = |value: &Decimal, default_min: usize, default_max: usize| {
+            let min = min.unwrap_or(default_min).min(MAX_DIGITS);
+            // With only one of the two set the other gives way.
+            let max = max.map_or(default_max.max(min), |max| max.min(MAX_DIGITS));
+            value
+                .round(max, self.options.rounding_mode, negative)
+                .with_min_frac(min.min(max))
+        };
+        let mut shortened: Option<&CompactPattern> = None;
+        let shown = match &self.options.style {
+            NumberStyle::Decimal => round(value, 0, 3),
+            NumberStyle::Percent => round(&value.shift(2), 0, 0),
+            NumberStyle::Currency(code) => {
+                let digits = StaticDataProvider::currency_meta(code).fraction_digits;
+                round(value, digits, digits)
+            }
+            NumberStyle::Unit(_) => round(value, 0, 2),
+            NumberStyle::Compact(_) => {
+                let size = value.to_f64();
+                let mut at = self
+                    .compact
+                    .iter()
+                    .take_while(|p| size < p.threshold)
+                    .count();
+                loop {
+                    let pattern = self.compact.get(at);
+                    let divisor = pattern.map_or(1.0, |p| p.divisor);
+                    let scaled = value.divide(divisor);
+                    let shown = round(&scaled, 0, scaled.two_digits());
+                    // 999,999 rounds to 1,000 thousand: that is a million.
+                    if at > 0 && shown.to_f64() * divisor >= self.compact[at - 1].threshold {
+                        at -= 1;
+                        continue;
+                    }
+                    shortened = pattern;
+                    break shown;
+                }
+            }
+        };
+
+        let is_zero = shown.is_zero();
+        let text = shown.to_string();
+        let category = PluralRules::new(&self.locale, PluralRuleType::Cardinal)
+            .select(PluralOperands::from_decimal_str(&text));
+        let sign = self.sign(negative && !is_zero, is_zero);
+        if let Some(alone) = shortened.and_then(|p| p.alone.as_deref()) {
+            if text == "1" {
+                return format!("{}{}", sign, alone);
+            }
+        }
+        self.finish(sign, &self.digits(&shown), category, shortened, provider)
+    }
+
+    /// The digits of `value` with separators, still as `0` to `9`.
+    fn digits(&self, value: &Decimal) -> String {
+        let missing = self
+            .options
+            .min_integer_digits
+            .min(MAX_DIGITS)
+            .saturating_sub(value.int.len());
+        let int = format!("{}{}", "0".repeat(missing), value.int);
+        let (mut decimal, mut group) = (&self.symbols.decimal, &self.symbols.group);
+        if let NumberStyle::Currency(_) = &self.options.style {
+            decimal = self.patterns.currency_decimal.as_ref().unwrap_or(decimal);
+            group = self.patterns.currency_group.as_ref().unwrap_or(group);
+        }
+        let primary = self.symbols.primary_group_size.max(1);
+        // Compact notation does not group four digits in any locale.
+        let min_grouping = match self.options.style {
+            NumberStyle::Compact(_) => self.patterns.min_grouping_digits.max(2),
+            _ => self.patterns.min_grouping_digits.max(1),
+        };
+        let int = if self.options.use_grouping && int.len() >= primary + min_grouping {
+            insert_groups(
+                &int,
+                primary,
+                self.symbols.secondary_group_size.max(1),
+                group,
+            )
+        } else {
+            int
+        };
+        if value.frac.is_empty() {
+            int
+        } else {
+            format!("{}{}{}", int, decimal, value.frac)
+        }
+    }
+
+    fn sign(&self, negative: bool, is_zero: bool) -> &str {
+        match self.options.sign_display {
+            SignDisplay::Never => "",
+            _ if negative => &self.symbols.minus,
+            SignDisplay::Always => &self.symbols.plus,
+            SignDisplay::ExceptZero if !is_zero => &self.symbols.plus,
+            _ => "",
+        }
+    }
+
+    /// Puts the sign and the symbols around the digits.
+    fn finish(
+        &self,
+        sign: &str,
+        digits: &str,
+        category: PluralCategory,
+        shortened: Option<&CompactPattern>,
         provider: &dyn LocaleDataProvider,
     ) -> String {
         let num_sys = self
@@ -431,192 +439,132 @@ impl NumberFormatter {
             .numbering_system
             .or_else(|| NumberingSystem::parse(&self.symbols.default_numbering_system))
             .unwrap_or(NumberingSystem::Latn);
-        let localized_digits = num_sys.transliterate(formatted_digits);
-
-        let sign_str = match self.options.sign_display {
-            SignDisplay::Auto => {
-                if eff_neg {
-                    self.symbols.minus.as_str()
-                } else {
-                    ""
-                }
-            }
-            SignDisplay::Always => {
-                if eff_neg {
-                    self.symbols.minus.as_str()
-                } else {
-                    self.symbols.plus.as_str()
-                }
-            }
-            SignDisplay::ExceptZero => {
-                if eff_neg {
-                    self.symbols.minus.as_str()
-                } else if !is_zero {
-                    self.symbols.plus.as_str()
-                } else {
-                    ""
-                }
-            }
-            SignDisplay::Never => "",
-        };
-
+        let digits = num_sys.transliterate(digits);
         match &self.options.style {
-            NumberStyle::Decimal => format!("{}{}", sign_str, localized_digits),
+            NumberStyle::Decimal => format!("{}{}", sign, digits),
             NumberStyle::Compact(_) => {
-                format!("{}{}{}", sign_str, localized_digits, compact_suffix)
+                let suffix = shortened.map_or("", |p| p.suffix.get(category));
+                format!("{}{}{}", sign, digits, suffix)
             }
             NumberStyle::Percent => {
-                let sp = if self.symbols.percent_space { " " } else { "" };
-                format!("{}{}{}{}", sign_str, localized_digits, sp, self.symbols.percent)
+                let body = self
+                    .patterns
+                    .percent
+                    .replace('0', &digits)
+                    .replace('%', &self.symbols.percent);
+                format!("{}{}", sign, body)
             }
-            NumberStyle::Currency(code) => {
-                let meta = StaticDataProvider::currency_meta(code);
-                let cur_label = match self.options.currency_display {
-                    CurrencyDisplay::Symbol => {
-                        if meta.symbol.is_empty() {
-                            code.clone()
-                        } else {
-                            meta.symbol.to_string()
-                        }
-                    }
-                    CurrencyDisplay::NarrowSymbol => {
-                        if meta.narrow.is_empty() {
-                            code.clone()
-                        } else {
-                            meta.narrow.to_string()
-                        }
-                    }
-                    CurrencyDisplay::Code => code.clone(),
-                    CurrencyDisplay::Name => provider
-                        .currency_name(&self.locale, code)
-                        .unwrap_or_else(|| code.clone()),
-                };
-                let is_name_or_code = matches!(
-                    self.options.currency_display,
-                    CurrencyDisplay::Code | CurrencyDisplay::Name
-                );
-                let use_space = self.symbols.currency_space || is_name_or_code;
-                let sp = if use_space { " " } else { "" };
+            NumberStyle::Unit(_) => {
+                let body = self
+                    .unit
+                    .as_ref()
+                    .map_or("{0}", |forms| forms.get(category));
+                format!("{}{}", sign, body.replace("{0}", &digits))
+            }
+            NumberStyle::Currency(code) => self.finish_currency(sign, &digits, code, provider),
+        }
+    }
 
-                let body = if self.options.currency_display == CurrencyDisplay::Name {
-                    format!("{} {}", localized_digits, cur_label)
-                } else if self.symbols.currency_prefix {
-                    format!("{}{}{}", cur_label, sp, localized_digits)
+    fn finish_currency(
+        &self,
+        sign: &str,
+        digits: &str,
+        code: &str,
+        provider: &dyn LocaleDataProvider,
+    ) -> String {
+        let meta = StaticDataProvider::currency_meta(code);
+        let or_code = |text: &str| if text.is_empty() { code } else { text }.to_string();
+        let label = match self.options.currency_display {
+            CurrencyDisplay::Symbol => self
+                .currency_symbol
+                .clone()
+                .unwrap_or_else(|| or_code(meta.symbol)),
+            CurrencyDisplay::NarrowSymbol => or_code(meta.narrow),
+            CurrencyDisplay::Code => code.to_string(),
+            CurrencyDisplay::Name => {
+                let name = provider
+                    .currency_name(&self.locale, code)
+                    .unwrap_or_else(|| code.to_string());
+                let accounting = self.options.currency_sign == CurrencySign::Accounting;
+                return if accounting && !sign.is_empty() && sign == self.symbols.minus {
+                    format!("({} {})", digits, name)
                 } else {
-                    format!("{}{}{}", localized_digits, sp, cur_label)
+                    format!("{}{} {}", sign, digits, name)
                 };
+            }
+        };
 
-                if eff_neg && self.options.currency_sign == CurrencySign::Accounting {
-                    format!("({})", body)
-                } else {
-                    format!("{}{}", sign_str, body)
+        let pattern = if sign.is_empty() {
+            &self.patterns.currency
+        } else if sign == self.symbols.minus
+            && self.options.currency_sign == CurrencySign::Accounting
+        {
+            &self.patterns.currency_accounting
+        } else {
+            &self.patterns.currency_negative
+        };
+        let mut out = String::with_capacity(pattern.len() + digits.len() + label.len());
+        let mut chars = pattern.chars().peekable();
+        while let Some(ch) = chars.next() {
+            let next = chars.peek();
+            match ch {
+                '¤' => {
+                    out.push_str(&label);
+                    // `CHF 5`, although `$5`.
+                    if next == Some(&'0') && label.ends_with(char::is_alphabetic) {
+                        out.push(' ');
+                    }
                 }
-            }
-            NumberStyle::Unit(unit_name) => {
-                let suf = localized_unit_suffix(&self.locale, unit_name, singular);
-                format!("{}{}{}", sign_str, localized_digits, suf)
+                '0' => {
+                    out.push_str(digits);
+                    if next == Some(&'¤') && label.starts_with(char::is_alphabetic) {
+                        out.push(' ');
+                    }
+                }
+                '-' => out.push_str(sign),
+                other => out.push(other),
             }
         }
+        out
     }
 }
 
-fn round_with_mode(value: f64, max_frac: usize, mode: RoundingMode) -> f64 {
-    let factor = pow10_f64(max_frac);
-    let scaled = value * factor;
-    let r = match mode {
-        RoundingMode::HalfExpand => scaled.round(),
-        RoundingMode::HalfEven => {
-            let fl = scaled.floor();
-            let diff = scaled - fl;
-            if (diff - 0.5).abs() < 1e-9 {
-                if (fl as i64) % 2 == 0 { fl } else { fl + 1.0 }
-            } else {
-                scaled.round()
-            }
-        }
-        RoundingMode::Floor => scaled.floor(),
-        RoundingMode::Ceil => scaled.ceil(),
-        RoundingMode::Trunc => scaled.trunc(),
-    };
-    r / factor
-}
-
-fn pow10_f64(exp: usize) -> f64 {
-    let mut p = 1.0f64;
-    for _ in 0..exp.min(12) {
-        p *= 10.0;
-    }
-    p
-}
-
-fn format_unsigned_decimal(
-    abs_val: f64,
-    min_int: usize,
-    min_frac: usize,
-    max_frac: usize,
-    use_grouping: bool,
-    symbols: &NumberSymbols,
-) -> String {
-    let raw = format!("{:.*}", max_frac.min(12), abs_val);
-    let (int_part_raw, frac_part_raw) = match raw.find('.') {
-        Some(pos) => (&raw[..pos], &raw[pos + 1..]),
-        None => (raw.as_str(), ""),
-    };
-    format_int_and_frac(
-        int_part_raw,
-        frac_part_raw,
-        min_int,
-        min_frac,
-        use_grouping,
-        symbols,
-    )
-}
-
-fn format_int_and_frac(
-    int_part_raw: &str,
-    frac_part_raw: &str,
-    min_int: usize,
-    min_frac: usize,
-    use_grouping: bool,
-    symbols: &NumberSymbols,
-) -> String {
-    // Pad integer part to min_int
-    let mut int_digits = String::new();
-    if int_part_raw.len() < min_int {
-        for _ in 0..(min_int - int_part_raw.len()) {
-            int_digits.push('0');
-        }
-    }
-    int_digits.push_str(int_part_raw);
-
-    // Insert grouping separators (supports Western 3,3 and Indian 3,2)
-    let grouped_int = if use_grouping && int_digits.len() > symbols.primary_group_size {
-        insert_groups(
-            &int_digits,
-            symbols.primary_group_size.max(1),
-            symbols.secondary_group_size.max(1),
-            &symbols.group,
-        )
+/// The patterns that the flags of a provider's symbols stand for.
+fn patterns_of(symbols: &NumberSymbols) -> NumberPatterns {
+    let space = if symbols.currency_space { " " } else { "" };
+    let currency = if symbols.currency_prefix {
+        format!("¤{}0", space)
     } else {
-        int_digits
+        format!("0{}¤", space)
     };
+    NumberPatterns {
+        min_grouping_digits: 1,
+        percent: if symbols.percent_space { "0 %" } else { "0%" }.to_string(),
+        currency_negative: format!("-{}", currency),
+        currency_accounting: format!("({})", currency),
+        currency_decimal: None,
+        currency_group: None,
+        currency,
+    }
+}
 
-    // Trim trailing zeros down to min_frac
-    let mut frac_len = frac_part_raw.len();
-    let frac_bytes = frac_part_raw.as_bytes();
-    while frac_len > min_frac && frac_bytes[frac_len - 1] == b'0' {
-        frac_len -= 1;
-    }
-    let mut frac_str = frac_part_raw[..frac_len].to_string();
-    while frac_str.len() < min_frac {
-        frac_str.push('0');
-    }
-
-    if frac_str.is_empty() {
-        grouped_int
-    } else {
-        format!("{}{}{}", grouped_int, symbols.decimal, frac_str)
-    }
+fn patterns_of_rules(
+    locale: &Locale,
+    provider: &dyn LocaleDataProvider,
+    display: CompactDisplay,
+) -> Vec<CompactPattern> {
+    let rules = provider.compact_rules(locale).into_iter();
+    rules
+        .map(|rule| CompactPattern {
+            threshold: rule.threshold,
+            divisor: rule.divisor,
+            suffix: PluralForms::new(match display {
+                CompactDisplay::Short => rule.short_suffix,
+                CompactDisplay::Long => rule.long_suffix,
+            }),
+            alone: None,
+        })
+        .collect()
 }
 
 fn insert_groups(digits: &str, primary: usize, secondary: usize, sep: &str) -> String {
@@ -635,57 +583,27 @@ fn insert_groups(digits: &str, primary: usize, secondary: usize, sep: &str) -> S
     rev_chunks.join(sep)
 }
 
-fn localized_unit_suffix(locale: &Locale, unit: &str, singular: bool) -> String {
-    let lang = locale.language();
-    match (lang, unit) {
-        (_, "celsius") => "°C".to_string(),
-        (_, "fahrenheit") => "°F".to_string(),
-        (_, "percent") => "%".to_string(),
-        ("zh", "kilometer") => "公里".to_string(),
-        ("zh", "kilometer-per-hour") => "公里/小时".to_string(),
-        ("zh", "meter") => "米".to_string(),
-        ("zh", "kilogram") => "千克".to_string(),
-        ("zh", "gram") => "克".to_string(),
-        ("zh", "second") => "秒".to_string(),
-        ("zh", "minute") => "分钟".to_string(),
-        ("zh", "hour") => "小时".to_string(),
-        ("zh", "day") => "天".to_string(),
-        ("zh", "byte") => "字节".to_string(),
-        ("zh", "kilobyte") => " KB".to_string(),
-        ("zh", "megabyte") => " MB".to_string(),
-        ("zh", "gigabyte") => " GB".to_string(),
-        ("ja", "kilometer") => " km".to_string(),
-        ("ja", "kilometer-per-hour") => " km/h".to_string(),
-        ("ja", "second") => "秒".to_string(),
-        ("ja", "minute") => "分".to_string(),
-        ("ja", "hour") => "時間".to_string(),
-        (_, "kilometer") => " km".to_string(),
-        (_, "kilometer-per-hour") => " km/h".to_string(),
-        (_, "meter") => " m".to_string(),
-        (_, "kilogram") => " kg".to_string(),
-        (_, "gram") => " g".to_string(),
-        (_, "second") => " s".to_string(),
-        (_, "minute") => " min".to_string(),
-        (_, "hour") => " hr".to_string(),
-        (_, "day") => {
-            if singular {
-                " day".to_string()
-            } else {
-                " days".to_string()
-            }
-        }
-        (_, "byte") => {
-            if singular {
-                " byte".to_string()
-            } else {
-                " bytes".to_string()
-            }
-        }
-        (_, "kilobyte") => " KB".to_string(),
-        (_, "megabyte") => " MB".to_string(),
-        (_, "gigabyte") => " GB".to_string(),
-        (_, other) => format!(" {}", other),
-    }
+/// The international symbol of a unit, or its name, for a locale without data for it.
+fn unit_symbol(unit: &str) -> PluralForms {
+    PluralForms::new(match unit {
+        "celsius" => "{0}°C".to_string(),
+        "fahrenheit" => "{0}°F".to_string(),
+        "percent" => "{0}%".to_string(),
+        "kilometer" => "{0} km".to_string(),
+        "kilometer-per-hour" => "{0} km/h".to_string(),
+        "meter" => "{0} m".to_string(),
+        "kilogram" => "{0} kg".to_string(),
+        "gram" => "{0} g".to_string(),
+        "second" => "{0} s".to_string(),
+        "minute" => "{0} min".to_string(),
+        "hour" => "{0} h".to_string(),
+        "day" => "{0} d".to_string(),
+        "byte" => "{0} B".to_string(),
+        "kilobyte" => "{0} KB".to_string(),
+        "megabyte" => "{0} MB".to_string(),
+        "gigabyte" => "{0} GB".to_string(),
+        other => format!("{{0}} {}", other),
+    })
 }
 
 #[cfg(test)]
