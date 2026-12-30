@@ -1,5 +1,5 @@
 //! Build script for the `embedded_ftlb` example: scans `locales/en-US.ftl` and generates
-//! typed message-key constants in `$OUT_DIR/keys.fr`, and constants with the text of the files.
+//! typed message-key constants in `$OUT_DIR/keys.fr`.
 
 use std::{env, fmt::Write, fs, path::PathBuf};
 
@@ -9,13 +9,10 @@ fn main() {
     let manifest_dir = env::var("FERO_MANIFEST_DIR").unwrap_or_else(|_| ".".to_string());
     let out_dir = env::var("FERO_OUT_DIR").expect("FERO_OUT_DIR must be set");
 
-    let read = |name: &str| {
-        let path = PathBuf::from(manifest_dir.as_str())
-            .join("locales")
-            .join(name);
-        fs::read_to_string(&path).expect("failed to read a file of locales/")
-    };
-    let source = read("en-US.ftl");
+    let path = PathBuf::from(manifest_dir)
+        .join("locales")
+        .join("en-US.ftl");
+    let source = fs::read_to_string(&path).expect("failed to read locales/en-US.ftl");
 
     let mut keys: Vec<String> = Vec::new();
     for line in source.lines() {
@@ -51,10 +48,6 @@ fn main() {
             "pub(crate) const MSG_{}: &str = \"{}\";",
             const_name, id
         );
-    }
-
-    for (const_name, text) in [("EN_US_FTL", &source), ("ZH_CN_FTL", &read("zh-CN.ftl"))] {
-        let _ = writeln!(generated, "pub(crate) const {}: &str = {:?};", const_name, text);
     }
 
     let out_path = PathBuf::from(out_dir).join("keys.fr");
