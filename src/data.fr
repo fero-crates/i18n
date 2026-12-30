@@ -237,7 +237,13 @@ impl PluralForms {
 
     /// Six texts in the order of the categories; an empty one is the same as the last.
     fn from_texts(texts: &[&str]) -> PluralForms {
-        let mut out = PluralForms::new(texts.get(5).or(texts.first()).copied().unwrap_or(""));
+        let mut out = PluralForms::new(
+            texts
+                .get(5)
+                .or_else(|| texts.first())
+                .copied()
+                .unwrap_or(""),
+        );
         if texts.len() > 5 {
             for (to, text) in out.special.iter_mut().zip(texts.iter()) {
                 if !text.is_empty() {
@@ -665,7 +671,8 @@ impl LocaleDataProvider for StaticDataProvider {
         };
         let short = compact_items(table.text(|row| row.compact_short));
         let long = compact_items(table.text(|row| row.compact_long));
-        let suffix = |items: &[&'static str]| items.get(7).or(items.last()).copied().unwrap_or("");
+        let suffix =
+            |items: &[&'static str]| items.get(7).or_else(|| items.last()).copied().unwrap_or("");
         let of = |list: &[Vec<&'static str>], items: &[&'static str]| {
             list.iter()
                 .find(|other| other[0] == items[0] && other[1] == items[1])
